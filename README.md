@@ -10,8 +10,8 @@ Multi-scale verification, closed-loop feedback, and mechanical architectural gua
 # 1. Recommended design & brownfield audit companions
 npx skills add mattpocock/skills --skill codebase-design --skill improve-codebase-architecture
 
-# 2. Install seamloop (replace <your-github-user>)
-npx skills add <your-github-user>/seamloop
+# 2. Install seamloop
+npx skills add dnatag/seamloop
 ```
 
 ## The 4 Verification Scales
