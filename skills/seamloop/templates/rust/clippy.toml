@@ -1,0 +1,7 @@
+# Drop into your Rust workspace root as `clippy.toml`.
+# Enforces SRP and prevents AI-generated god-functions inside a component seam.
+
+too-many-lines-threshold = 80
+cognitive-complexity-threshold = 15
+too-many-arguments-threshold = 5
+type-complexity-threshold = 150
