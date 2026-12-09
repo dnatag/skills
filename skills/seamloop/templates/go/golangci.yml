@@ -1,4 +1,4 @@
-# Drop into your Go repo root as `.golangci.yml`.
+# Copy to your Go repo root as `.golangci.yml` (stored without the dot so skill installers keep it).
 # Enforces SRP, complexity caps, and cross-component isolation via depguard.
 
 version: "2"
