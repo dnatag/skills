@@ -10,9 +10,14 @@ Multi-scale verification, closed-loop feedback, and mechanical architectural gua
 # 1. Recommended design & brownfield audit companions
 npx skills add mattpocock/skills --skill codebase-design --skill improve-codebase-architecture
 
-# 2. Install seamloop
-npx skills add dnatag/seamloop
+# 2. Install seamloop (it lives in the dnatag/skills repo)
+npx skills add dnatag/skills --skill seamloop
+
+# Global install, no prompts (rerun to pick up a new version)
+npx skills add dnatag/skills --skill seamloop -g -y
 ```
+
+> `npx skills add dnatag/seamloop` fails with an authentication error: that repo does not exist.
 
 ## The 4 Verification Scales
 
@@ -26,7 +31,7 @@ npx skills add dnatag/seamloop
 ## Repo Structure
 
 ```text
-seamloop/
+skills/            # github.com/dnatag/skills
 ├── LICENSE
 ├── README.md
 └── skills/
