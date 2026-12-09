@@ -101,7 +101,9 @@ and private signatures stay changeable together with their callers.
   Before merge add `--strict`: nothing merged is red.
 - **Extract a seam only when:** the SRP smell or a contract mismatch fires
   (Hard Stop 2–3), a third copy of the same code appears, or a component gains
-  a second reason to change. The dependency-edge check runs every run.
+  a second reason to change. Check dependency edges on every run: Go via
+  golangci `depguard` or `--edges FILE` (verify fails without one of them,
+  unless `--no-lint`); Rust has no edge check yet, so review `use` lines.
 
 ### Run Budgets
 - **Red cap:** a run adds no more new red cases than it turns green, and at

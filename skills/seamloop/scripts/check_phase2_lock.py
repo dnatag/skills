@@ -5,20 +5,22 @@ Frozen globs (any change since --base, or in the working tree, fails):
 linter configs, cassettes, and every --lock glob. Ports are frozen only when
 passed with --lock (give each lock a witness; see SKILL.md).
 
-Ratchet (needs --lang and --target; uses --base): runs the target's tests at
-<base> in a temporary git worktree (cached under .git/seamloop/), then in the
-working tree. Every test ID that passed at base must still exist and pass, and
-no line inside a locked top-level test body may be removed or changed (adding
-lines is fine). Red tests and helpers stay free to change.
+Ratchet (uses --base): runs the target's tests at <base> in a temporary git
+worktree (cached under .git/seamloop/), then in the working tree, with the same
+flags. Every test ID that passed at base must still exist and pass, and no line
+inside a locked top-level test body may be removed or changed. Lines may be
+added, except early exits or disabling wrappers (`return`, `if false`, block
+comments, `goto`), which are rejected as a heuristic guard.
 
 Red budget: a run may add no more new red tests than it turns green, and at
 most --max-new-red (default 5). --strict (before merge) requires zero red.
-Without --base every test of the target must pass.
+Without --base every test of the target must pass. A target with no tests
+fails.
 
 Usage:
-    check_phase2_lock.py [--base SHA] [--lock GLOB ...]
-                         [--lang go|rust --target PKG_PATH_OR_COMPONENT]
-                         [--rename OLD=NEW ...] [--max-new-red N] [--strict]
+    check_phase2_lock.py --lang go|rust --target PKG_PATH_OR_COMPONENT
+                         [--base SHA] [--lock GLOB ...] [--rename OLD=NEW ...]
+                         [--max-new-red N] [--strict]
 """
 
 import argparse
@@ -40,10 +42,21 @@ FROZEN_PATTERNS = [
     "cassettes/**",
 ]
 
+# Bump when the snapshot format or test flags change, so old caches are ignored.
+SNAPSHOT_VERSION = "2"
+
+# Inserted lines inside a locked body that can neutralize it while every
+# original line survives. Heuristic, not a proof.
+NEUTRALIZERS = re.compile(r"\breturn\b|\bgoto\b|/\*|\*/|^\s*if\s+(?:false|true|!true)\b")
+
 
 def die(msg: str) -> None:
     print(f"[seamloop] {msg}", file=sys.stderr)
     sys.exit(2)
+
+
+def warn(msg: str) -> None:
+    print(f"[seamloop]   WARNING: {msg}")
 
 
 def git(*args: str, cwd: str | None = None) -> str:
@@ -88,90 +101,117 @@ def check_frozen(root: str, base: str | None, extra: list[str]) -> list[str]:
 
 # --------------------------------------------------------------------------
 # Test runs
+#
+# Each runner returns a Run: status {test_id: pass|fail|skip}, per-test output,
+# the set of packages/crates that failed to compile, and an env_error string
+# when the toolchain failed before any test or compile result was reported.
 # --------------------------------------------------------------------------
 
 
-def run_go(cwd: str, pkg: str, race: bool) -> tuple[dict, dict]:
-    cmd = ["go", "test", "-json", "-count=1"]
-    if race:
-        cmd.append("-race")
-    cmd.append(f"{pkg}/...")
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False, cwd=cwd)
-    status: dict[str, str] = {}
-    output: dict[str, list[str]] = {}
+class Run:
+    def __init__(self) -> None:
+        self.status: dict[str, str] = {}
+        self.output: dict[str, list[str]] = {}
+        self.build_failed: dict[str, str] = {}  # package/crate -> output tail
+        self.env_error: str = ""
+
+
+GO_FLAGS = ["-race"]
+
+
+def run_go(cwd: str, pkg: str) -> Run:
+    proc = subprocess.run(
+        ["go", "test", "-json", "-count=1", *GO_FLAGS, f"{pkg}/..."],
+        capture_output=True, text=True, check=False, cwd=cwd,
+    )
+    run = Run()
+    seen_pkgs: set[str] = set()
+    pkg_fail: set[str] = set()
+    build_out: dict[str, list[str]] = {}
+    events = 0
     for line in proc.stdout.splitlines():
         try:
             ev = json.loads(line)
         except json.JSONDecodeError:
             continue
+        events += 1
+        action = ev.get("Action")
+        if action in ("build-output", "build-fail"):
+            ip = ev.get("ImportPath", "")
+            build_out.setdefault(ip, []).append(ev.get("Output", ""))
+            continue
         pkg_name = ev.get("Package", "")
         test = ev.get("Test")
-        key = f"{pkg_name}::{test}" if test else f"{pkg_name}::<package>"
-        action = ev.get("Action")
+        if not test:
+            if action == "output":
+                build_out.setdefault(pkg_name, []).append(ev.get("Output", ""))
+            elif action == "fail":
+                pkg_fail.add(pkg_name)
+            continue
+        seen_pkgs.add(pkg_name)
+        key = f"{pkg_name}::{test}"
         if action == "output":
-            output.setdefault(key, []).append(ev.get("Output", ""))
-        elif action in ("pass", "fail", "skip") and test:
-            status[key] = action
-        elif action == "fail" and not test and not any(
-            k.startswith(f"{pkg_name}::") and k != key for k in status
-        ):
-            status[key] = "fail"  # build failure: no tests ran
-    if proc.stderr.strip() and not status:
-        output.setdefault("<go>", []).append(proc.stderr)
-        status["<go>::<build>"] = "fail"
-    return status, output
+            run.output.setdefault(key, []).append(ev.get("Output", ""))
+        elif action in ("pass", "fail", "skip"):
+            run.status[key] = action
+    for p in pkg_fail - seen_pkgs:
+        # Package failed with no test events: it did not compile (or TestMain died).
+        tail = "".join(build_out.get(p, []) + build_out.get(f"{p} [{p}.test]", []))
+        run.build_failed[p] = tail[-3000:] or proc.stderr[-3000:]
+    if proc.returncode != 0 and events == 0:
+        run.env_error = (proc.stderr or proc.stdout)[-3000:]
+    return run
 
 
-RUST_RUNNING = re.compile(r"^\s*Running (?:unittests )?(\S+)")
+RUST_RUNNING = re.compile(r"^\s*Running (?:unittests )?(\S+)(?: \(([^)]+)\))?")
 RUST_TEST = re.compile(r"^test (\S+) \.\.\. (ok|FAILED|ignored)")
+RUST_COMPILE_FAIL = re.compile(r"error: could not compile `([^`]+)`")
 
 
-def run_rust(cwd: str, component: str, target_dir: str | None) -> tuple[dict, dict]:
-    env = dict(os.environ)
-    if target_dir:
-        env["CARGO_TARGET_DIR"] = target_dir
+def rust_in_target(component: str, src: str, name: str) -> bool:
+    if os.path.basename(src) == f"{component}_integration.rs":
+        return True
+    return name.startswith(f"{component}::") or f"::{component}::" in name
+
+
+def run_rust(cwd: str, component: str, target_dir: str) -> Run:
+    env = dict(os.environ, CARGO_TARGET_DIR=target_dir)
     proc = subprocess.run(
         ["cargo", "test", "--no-fail-fast"],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, check=False, cwd=cwd, env=env,
     )
-    status: dict[str, str] = {}
-    binary = ""
+    run = Run()
+    src, crate = "", ""
+    tests_seen = 0
     for line in proc.stdout.splitlines():
         m = RUST_RUNNING.match(line)
         if m:
-            binary = m.group(1)
+            src = m.group(1)
+            deps = m.group(2) or ""
+            crate = re.sub(r"-[0-9a-f]{8,}$", "", os.path.basename(deps)) or "?"
             continue
         m = RUST_TEST.match(line)
         if not m:
             continue
+        tests_seen += 1
         name, result = m.groups()
-        in_target = (
-            name.startswith(f"{component}::")
-            or f"::{component}::" in name
-            or f"{component}_integration" in binary
-        )
-        if in_target:
-            status[f"{binary}::{name}"] = {"ok": "pass", "FAILED": "fail"}.get(
+        if rust_in_target(component, src, name):
+            run.status[f"{crate}:{src}::{name}"] = {"ok": "pass", "FAILED": "fail"}.get(
                 result, "skip"
             )
-    output = {"<cargo>": [proc.stdout[-4000:]]} if proc.returncode else {}
-    if proc.returncode and not status:
-        status["<cargo>::<build>"] = "fail"
-    return status, output
+    for crate_name in RUST_COMPILE_FAIL.findall(proc.stdout):
+        run.build_failed[crate_name] = proc.stdout[-3000:]
+    if proc.returncode != 0 and tests_seen == 0 and not run.build_failed:
+        run.env_error = proc.stdout[-3000:]
+    if proc.returncode != 0:
+        run.output["<cargo>"] = [proc.stdout[-3000:]]
+    return run
 
 
 # --------------------------------------------------------------------------
 # Test bodies
 # --------------------------------------------------------------------------
-
-
-def walk(root: str, suffix: str):
-    for d, dirs, files in os.walk(root):
-        dirs[:] = [x for x in dirs if x not in (".git", "target", "vendor", "node_modules")]
-        for f in files:
-            if f.endswith(suffix):
-                yield os.path.join(d, f)
 
 
 def extract(path: str, sig: re.Pattern) -> list[list[str]]:
@@ -190,66 +230,113 @@ def extract(path: str, sig: re.Pattern) -> list[list[str]]:
     return bodies
 
 
-def go_dirs(root: str, target: str) -> dict[str, str]:
+def go_test_files(root: str, target: str) -> dict[str, list[str]]:
+    """Import path -> test files go would compile (build tags respected)."""
+    fmt = "{{.ImportPath}}\t{{.Dir}}\t{{join .TestGoFiles \",\"}}\t{{join .XTestGoFiles \",\"}}"
     proc = subprocess.run(
-        ["go", "list", "-f", "{{.ImportPath}} {{.Dir}}", f"{target}/..."],
+        ["go", "list", *GO_FLAGS, "-f", fmt, f"{target}/..."],
         capture_output=True, text=True, check=False, cwd=root,
     )
-    dirs = {}
+    files: dict[str, list[str]] = {}
     for line in proc.stdout.splitlines():
-        imp, _, d = line.partition(" ")
-        dirs[imp] = d
-        dirs[imp + "_test"] = d  # external test package
-    return dirs
+        imp, d, t, x = (line.split("\t") + ["", "", ""])[:4]
+        files[imp] = [os.path.join(d, f) for f in (t.split(",") + x.split(",")) if f]
+    return files
 
 
-def go_body(pkg_dir: str, test: str) -> list[str] | None:
+def go_body(files: list[str], test: str) -> list[str] | None:
     sig = re.compile(rf"^()func {re.escape(test)}\(")
-    found = []
-    for name in sorted(os.listdir(pkg_dir)):
-        if name.endswith("_test.go"):
-            found += extract(os.path.join(pkg_dir, name), sig)
+    found = [b for f in files for b in extract(f, sig)]
     return found[0] if len(found) == 1 else None
 
 
-def rust_body(root: str, name: str) -> list[str] | None:
-    fn = name.split("::")[-1]
+def rust_crate_dirs(root: str) -> dict[str, str]:
+    """Compiled target name (as in target/debug/deps) -> package directory."""
+    proc = subprocess.run(
+        ["cargo", "metadata", "--no-deps", "--format-version", "1"],
+        capture_output=True, text=True, check=False, cwd=root,
+    )
+    dirs: dict[str, str] = {}
+    try:
+        meta = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return dirs
+    for pkg in meta.get("packages", []):
+        pdir = os.path.dirname(pkg["manifest_path"])
+        for tgt in pkg.get("targets", []):
+            dirs[tgt["name"].replace("-", "_")] = pdir
+    return dirs
+
+
+def rust_candidates(root: str, src: str) -> list[str]:
+    out = []
+    for d, dirs, files in os.walk(root):
+        dirs[:] = [x for x in dirs if x not in (".git", "target", "vendor", "node_modules")]
+        out += [os.path.join(d, f) for f in files if f.endswith(".rs")]
+    if src.startswith("tests/") or "/tests/" in src:
+        stem = os.path.splitext(os.path.basename(src))[0]
+        out = [p for p in out if os.path.basename(p) == f"{stem}.rs" or f"/tests/{stem}/" in p]
+    return out
+
+
+def rust_body(root: str, tid: str, crate_dirs: dict[str, str]) -> list[str] | None:
+    head, _, name = tid.partition("::")
+    crate, _, src = head.partition(":")
+    root = crate_dirs.get(crate, root)
+    parts = name.split("::")
+    fn, modules = parts[-1], [m for m in parts[:-1] if m != "tests"]
     sig = re.compile(
         rf"^(\s*)(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn {re.escape(fn)}\s*[(<]"
     )
     found = []
-    for path in walk(root, ".rs"):
-        found += extract(path, sig)
-    return found[0] if len(found) == 1 else None
+    for path in rust_candidates(root, src):
+        for body in extract(path, sig):
+            found.append((path, body))
+    if len(found) > 1 and modules:
+        # Narrow by module path: src/<m>/..., src/<m>.rs
+        found = [
+            (p, b) for p, b in found
+            if all(f"/{m}/" in p or p.endswith(f"/{m}.rs") for m in modules)
+        ] or found
+    return found[0][1] if len(found) == 1 else None
 
 
-def bodies_for(root: str, lang: str, target: str, passed: list[str]) -> dict:
+def bodies_for(root: str, lang: str, target: str, ids: list[str]) -> tuple[dict, list[str]]:
+    """Return ({test_id: body}, [ids whose body could not be resolved])."""
     bodies: dict[str, list[str]] = {}
-    dirs = go_dirs(root, target) if lang == "go" else {}
-    for tid in passed:
+    unresolved: list[str] = []
+    files = go_test_files(root, target) if lang == "go" else {}
+    crate_dirs = rust_crate_dirs(root) if lang == "rust" else {}
+    for tid in ids:
         pkg, _, test = tid.partition("::")
         if lang == "go":
-            if "/" in test or test.startswith("<"):
+            if "/" in test:
                 continue  # subtests are locked by ID; the parent holds the body
-            if pkg not in dirs:
-                continue
-            body = go_body(dirs[pkg], test)
+            body = go_body(files.get(pkg, []), test)
         else:
-            body = rust_body(root, test)
-        if body is not None:
+            body = rust_body(root, tid, crate_dirs)
+        if body is None:
+            unresolved.append(tid)
+        else:
             bodies[tid] = body
-    return bodies
+    return bodies, unresolved
 
 
-def subsequence_gap(base: list[str], cur: list[str]) -> str | None:
-    """Return the first base line missing (in order) from cur, else None."""
+def body_violation(base: list[str], cur: list[str]) -> str | None:
+    """Base lines must survive in order; inserted lines may not neutralize."""
+    matched: list[int] = []
     i = 0
     for line in base:
         while i < len(cur) and cur[i] != line:
             i += 1
         if i == len(cur):
-            return line
+            return f"removed/changed line: {line.strip()}"
+        matched.append(i)
         i += 1
+    keep = set(matched)
+    for k in range(matched[0], matched[-1]):
+        if k not in keep and NEUTRALIZERS.search(cur[k]):
+            return f"inserted line can disable the test: {cur[k].strip()}"
     return None
 
 
@@ -258,20 +345,24 @@ def subsequence_gap(base: list[str], cur: list[str]) -> str | None:
 # --------------------------------------------------------------------------
 
 
-def run_tests(lang: str, cwd: str, target: str, race: bool, cache_root: str):
+def run_tests(lang: str, cwd: str, target: str, cache_root: str) -> Run:
     if lang == "go":
-        return run_go(cwd, target, race)
+        return run_go(cwd, target)
     return run_rust(cwd, target, os.path.join(cache_root, "cargo-target"))
+
+
+def cache_dir(root: str) -> str:
+    common = git("rev-parse", "--git-common-dir", cwd=root).strip()
+    path = os.path.join(root, common, "seamloop")
+    os.makedirs(path, exist_ok=True)
+    return path
 
 
 def base_snapshot(root: str, prefix: str, base: str, lang: str, target: str) -> dict:
     sha = git("rev-parse", f"{base}^{{commit}}", cwd=root).strip()
-    common = git("rev-parse", "--git-common-dir", cwd=root).strip()
-    cache_root = os.path.join(root, common) if not os.path.isabs(common) else common
-    cache_root = os.path.join(cache_root, "seamloop")
-    os.makedirs(cache_root, exist_ok=True)
+    cache_root = cache_dir(root)
     slug = re.sub(r"[^A-Za-z0-9_.-]", "_", target)
-    cache = os.path.join(cache_root, f"{sha}-{lang}-{slug}.json")
+    cache = os.path.join(cache_root, f"v{SNAPSHOT_VERSION}-{sha}-{lang}-{slug}.json")
     if os.path.exists(cache):
         with open(cache, encoding="utf-8") as fh:
             return json.load(fh)
@@ -281,12 +372,20 @@ def base_snapshot(root: str, prefix: str, base: str, lang: str, target: str) -> 
     try:
         git("worktree", "add", "--detach", "--force", wt, sha, cwd=root)
         cwd = os.path.join(wt, prefix)
-        status, _ = run_tests(lang, cwd, target, False, cache_root)
-        passed = [t for t, s in status.items() if s == "pass"]
+        run = run_tests(lang, cwd, target, cache_root)
+        if run.env_error:
+            die(
+                f"base run at {sha[:12]} failed before any test ran; refusing to "
+                f"cache an empty ratchet. Fix the environment and retry:\n{run.env_error}"
+            )
+        passed = [t for t, s in run.status.items() if s == "pass"]
+        bodies, unresolved = bodies_for(cwd, lang, target, passed)
         snap = {
             "sha": sha,
-            "status": status,
-            "bodies": bodies_for(cwd, lang, target, passed),
+            "status": run.status,
+            "bodies": bodies,
+            "unresolved": unresolved,
+            "build_failed": sorted(run.build_failed),
         }
     finally:
         subprocess.run(
@@ -294,8 +393,9 @@ def base_snapshot(root: str, prefix: str, base: str, lang: str, target: str) -> 
             capture_output=True, check=False, cwd=root,
         )
         shutil.rmtree(wt, ignore_errors=True)
-    with open(cache, "w", encoding="utf-8") as fh:
-        json.dump(snap, fh)
+    if not snap["build_failed"]:  # a failure may be environmental: rerun next time
+        with open(cache, "w", encoding="utf-8") as fh:
+            json.dump(snap, fh)
     return snap
 
 
@@ -313,14 +413,28 @@ def apply_renames(lines: list[str], renames: list[tuple[str, str]]) -> list[str]
     return out
 
 
+def owner(tid: str, lang: str) -> str:
+    """Package (Go) or crate (Rust) a test ID belongs to."""
+    head = tid.split("::", 1)[0]
+    return head if lang == "go" else head.split(":", 1)[0]
+
+
 def ratchet(args, root: str, prefix: str) -> list[str]:
     cwd = os.path.join(root, prefix)
-    cache_root = os.path.join(root, git("rev-parse", "--git-common-dir", cwd=root).strip(), "seamloop")
     errors: list[str] = []
     print("[seamloop]   running tests in the working tree...")
-    cur, out = run_tests(args.lang, cwd, args.target, args.lang == "go", cache_root)
+    run = run_tests(args.lang, cwd, args.target, cache_dir(root))
+    if run.env_error:
+        die(f"test run failed before any test ran:\n{run.env_error}")
+    cur = run.status
+
+    for name, tail in run.build_failed.items():
+        errors.append(f"does not compile: {name}\n      " + tail.strip().replace("\n", "\n      ")[-2500:])
+    broken = set(run.build_failed)
 
     red_now = leaves(t for t, s in cur.items() if s == "fail")
+    if not cur and not broken:
+        errors.append(f"no tests matched target '{args.target}' (typo, or no tests yet?)")
 
     if not args.base:
         if red_now:
@@ -328,22 +442,33 @@ def ratchet(args, root: str, prefix: str) -> list[str]:
     else:
         snap = base_snapshot(root, prefix, args.base, args.lang, args.target)
         base = snap["status"]
+        if snap.get("build_failed"):
+            warn(f"at base these did not compile, so none of their tests are locked: {', '.join(snap['build_failed'])}")
+        if snap.get("unresolved"):
+            warn(
+                "locked by ID only; body not resolved (duplicate or unusual signature): "
+                + ", ".join(snap["unresolved"])
+            )
         locked = [t for t, s in base.items() if s == "pass"]
         for tid in sorted(locked):
+            if owner(tid, args.lang) in broken:
+                continue  # reported once as a compile failure
             if tid not in cur:
                 errors.append(f"locked test missing (deleted or renamed): {tid}")
             elif cur[tid] != "pass":
                 errors.append(f"locked test no longer passes ({cur[tid]}): {tid}")
 
         renames = [tuple(r.split("=", 1)) for r in args.rename]
-        cur_bodies = bodies_for(cwd, args.lang, args.target, list(snap["bodies"]))
+        cur_bodies, _ = bodies_for(cwd, args.lang, args.target, list(snap["bodies"]))
         for tid, body in snap["bodies"].items():
             now = cur_bodies.get(tid)
             if now is None:
-                continue  # reported above if the test itself went missing
-            gap = subsequence_gap(apply_renames(body, renames), now)
-            if gap is not None:
-                errors.append(f"locked test body changed: {tid}\n      removed/changed line: {gap.strip()}")
+                if tid in cur:
+                    errors.append(f"locked test body not found (moved or duplicated?): {tid}")
+                continue  # otherwise reported above as missing
+            problem = body_violation(apply_renames(body, renames), now)
+            if problem:
+                errors.append(f"locked test body changed: {tid}\n      {problem}")
 
         base_red = {t for t, s in base.items() if s == "fail"}
         new_red = red_now - set(base)
@@ -357,17 +482,14 @@ def ratchet(args, root: str, prefix: str) -> list[str]:
                 f"red budget exceeded: {len(new_red)} new red vs {len(turned_green)} "
                 f"turned green (cap {args.max_new_red}): {', '.join(sorted(new_red))}"
             )
-        if args.strict and red_now:
-            errors.append(f"--strict: {len(red_now)} red test(s); nothing merged is red")
+    if args.strict and (red_now or broken):
+        errors.append(f"--strict: {len(red_now)} red test(s), {len(broken)} not compiling; nothing merged is red")
 
     for tid in sorted(red_now)[:10]:
         print(f"[seamloop]   RED {tid}")
-        tail = "".join(out.get(tid, []))[-1500:].rstrip()
+        tail = "".join(run.output.get(tid, []))[-1500:].rstrip()
         if tail:
             print("      " + tail.replace("\n", "\n      "))
-    for key in ("<go>", "<cargo>"):
-        if key in out and (cur.get(f"{key}::<build>") == "fail"):
-            print("".join(out[key])[-3000:])
     return errors
 
 
@@ -376,17 +498,15 @@ def ratchet(args, root: str, prefix: str) -> list[str]:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Phase 2 frozen globs + test ratchet.")
-    ap.add_argument("--base", help="Lock commit SHA; check commits base..HEAD and ratchet against it.")
+    ap.add_argument("--lang", choices=["go", "rust"], required=True)
+    ap.add_argument("--target", required=True, help="Go package path (./internal/x) or Rust component name.")
+    ap.add_argument("--base", help="Slice lock SHA; check commits base..HEAD and ratchet against it.")
     ap.add_argument("--lock", action="append", default=[], help="Extra frozen glob (repeatable). Name its witness.")
-    ap.add_argument("--lang", choices=["go", "rust"], help="Enables the test ratchet.")
-    ap.add_argument("--target", help="Go package path (./internal/x) or Rust component name.")
     ap.add_argument("--rename", action="append", default=[], metavar="OLD=NEW",
                     help="Identifier renamed in this run; applied to locked bodies before comparing.")
     ap.add_argument("--max-new-red", type=int, default=5)
     ap.add_argument("--strict", action="store_true", help="Pre-merge: zero red tests.")
     args = ap.parse_args()
-    if bool(args.lang) != bool(args.target):
-        die("--lang and --target go together")
     if any("=" not in r for r in args.rename):
         die("--rename takes OLD=NEW")
 
@@ -394,8 +514,7 @@ def main() -> int:
     prefix = git("rev-parse", "--show-prefix").strip()
 
     errors = [f"frozen file changed: {p}" for p in check_frozen(root, args.base, args.lock)]
-    if args.lang:
-        errors += ratchet(args, root, prefix)
+    errors += ratchet(args, root, prefix)
 
     if errors:
         print("[seamloop] PHASE 2 LOCK VIOLATION:")

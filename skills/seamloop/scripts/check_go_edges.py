@@ -70,7 +70,12 @@ def main() -> int:
         print(__doc__, file=sys.stderr)
         return 2
     pkg, edges_file = sys.argv[1], sys.argv[2]
-    module = go("list", "-m").strip().splitlines()[0]
+    # The target's own module (go list -m alone lists every go.work module).
+    mods = go("list", "-f", "{{with .Module}}{{.Path}}{{end}}", f"{pkg.rstrip('/')}/...").split()
+    if not mods:
+        print(f"[seamloop] {pkg} is not in a Go module", file=sys.stderr)
+        return 2
+    module = mods[0]
     edges = load_edges(edges_file, module)
 
     listing = go("list", "-f", "{{.ImportPath}}{{range .Imports}} {{.}}{{end}}", f"{pkg.rstrip('/')}/...")
