@@ -1,5 +1,6 @@
 ---
 name: seamloop
+version: 1.1.0
 description: >
   Enforce component-level SRP seams, deterministic integration testing,
   mechanical Phase 2 contract locks, Seam Escalation stop conditions, and
@@ -28,6 +29,8 @@ design baseline, and enforce execution mechanically through the phases below.
    isolated live LLM call. Run only when prompts, models, or tool schemas
    change. Promote verified live traces down to Scale 2 cassettes
    (see `references/cassette-refresh.md`).
+   No LLM? Scale 3 is the real external dependency (package manager, network
+   service, OS tool); its recorded outputs are the cassettes.
 4. **Scale 4 — System E2E:** Thin smoke suite (2–3 critical paths) run
    pre-merge or nightly. Never use Scale 4 as the inner coding loop.
 
@@ -48,6 +51,11 @@ design baseline, and enforce execution mechanically through the phases below.
 4. **STOP** and ask the human to review, commit, and lock the Port definitions
    and integration test harness before entering Phase 2.
 
+**Multi-component feature:** lock all Ports and the facade harness first (one
+Phase 1 gate), then build pure cores, then adapters, then the facade, one
+Phase 2 loop each. Record the lock commit SHA and pass it as `--base` to every
+Phase 2 verification.
+
 ### Phase 2 — Fast Autonomous Implementation (Scale 1 & Scale 2)
 - **Allowed edits:** Internal implementation files and Scale 1 property tests
   inside the target component ONLY.
@@ -57,10 +65,14 @@ design baseline, and enforce execution mechanically through the phases below.
   `.golangci.yml`).
 - **Verification command (run on every iteration):**
   ```bash
-  ./skills/seamloop/scripts/verify_component.sh <rust|go> <component>
+  ./skills/seamloop/scripts/verify_component.sh <rust|go> <component|pkg-path> --base <lock-sha>
   ```
-  This enforces `check_phase2_lock.py`, runs Scale 1 + Scale 2 tests, and runs
-  the structural linter gate.
+  This enforces `check_phase2_lock.py` (commits since `<lock-sha>` plus staged,
+  unstaged and untracked files), runs Scale 1 + Scale 2 tests, and runs the
+  structural linter gate. For Go, pass a package path (e.g.
+  `./internal/checkout/order`) when the component is not under `./internal/`; add
+  `--no-lint` only if the repo has no golangci config, which falls back to
+  `go vet` and says so.
 
 ### Phase 3 — Scoped Eval & Cassette Refresh (Scale 3)
 - Triggered ONLY when prompts, model IDs, or agent tool schemas change.
@@ -82,7 +94,9 @@ occur during Phase 2:
    widening visibility, or importing a sibling component directly.
 3. **SRP smell:** A single component integration test requires **more than 3
    faked Ports** or takes **longer than 100ms** (signals the component must be
-   split before continuing).
+   split before continuing). Adapters that own OS processes or sockets are
+   tested against real stubs outside the 100ms Scale 2 budget; make their
+   timeouts injectable so tests stay fast.
 
 Emit this exact report and wait for human approval:
 
