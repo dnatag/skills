@@ -24,7 +24,7 @@ npx skills update seamloop
 
 `npx skills` installs from `main`; to pin an older version, check out its commit and copy `skills/seamloop/` into your agent's skills folder.
 
-**Requirements:** `git`, `python3` (3.10+), and `go` or `cargo`. Optional: `golangci-lint` for Go. The Kotlin map gate needs no toolchain.
+**Requirements:** `git`, `python3` (3.10+), and `go` or `cargo`. Optional: `golangci-lint` for Go. The Kotlin map gate needs no toolchain. Go tests run with `-race` (needs cgo and a C toolchain on some platforms).
 
 ## The 4 Verification Scales
 
@@ -37,9 +37,9 @@ npx skills update seamloop
 
 ## How a Run Works
 
-1. **Phase 0 — Feature map.** A feature is a cluster of components; a flat list of files in one package is not structure. Split it into `core`, `adapter`, `facade` (and a `wire` composition root), one package each under one root, and write the map. Order: cores, adapters, facade, wiring. The map is not a lock: nothing is frozen and no test is written up front. Map and interface changes are human decisions — the agent proposes them in a Seam Escalation.
+1. **Phase 0 — Feature map.** A feature is a cluster of components; a flat list of files in one package is not structure. Split it into `core`, `adapter`, `facade` (and a `wire` composition root), one package each under one root, and write the map. Order: cores, adapters, facade, wiring. No test is written up front. The map is human-owned and frozen: the agent proposes; you edit it between slices, never under a running slice. Interface changes are likewise human decisions, proposed in a Seam Escalation.
 2. **Phase 1 — Slice contract.** Pick the next component as one vertical slice. Before code, fix only effect authority, the replay point, named security invariants and at most 3 skeleton cases (≤3 Ports, ~10 cases per gate). A human gate is needed only for external-consumer contracts, LLM Ports, lock changes, and any map or Port/interface change. Commit; that SHA is the slice's `--base`.
-3. **Phase 2 — Implement under the ratchet.** Run `verify_component.sh` on every iteration. Tests that passed at `--base` must keep existing, passing and keeping every line of their body; red tests and helpers stay free to change. A run may add no more new red tests than it turns green (max 5).
+3. **Phase 2 — Implement under the ratchet.** Run `verify_component.sh` on every iteration. Tests that passed at `--base` must keep existing, passing and keeping every line of their body; red tests and helpers stay free to change. A run may add no more new red tests than it turns green (max 5, measured against the slice baseline; a skipped test that starts failing counts as new red).
 4. **Phase 3 — Cassette refresh**, only when prompts, models or tool schemas change.
 5. **Hard stop** after the third failed fix, on a contract mismatch, or on an SRP smell: emit a Seam Escalation.
 
@@ -69,9 +69,9 @@ $SL/verify_component.sh go ./internal/checkout/order --base <slice-sha> --edges 
 | `--lock GLOB` | Extra frozen glob (e.g. a witnessed `ports.go`). Linter configs and cassettes are always frozen. |
 | `--rename OLD=NEW` | An identifier renamed this run; applied to locked test bodies before comparing. |
 | `--max-new-red N` | Red budget cap (default 5). |
-| `--strict` | Pre-merge: zero red tests, and every declared component has code. |
-| `--edges FILE` | Go and Kotlin: the feature map (`feature`, `component` and `effect` lines) plus the allowed imports, one `<importer> <imported>` per line (Go: `./` = module root; Kotlin: package names; `/...` = subtree). Required on every run. |
-| `--no-lint` | Go: without `--edges`, skip the map; edges and structure not checked (printed). |
+| `--strict` | Pre-merge: zero red tests, at least one executed passing test, and every declared component has code. Requires `--base` and the map; refuses `--no-lint`. |
+| `--edges FILE` | Go and Kotlin: the feature map (`feature`, `component` and `effect` lines) plus the allowed imports, one `<importer> <imported>` per line (Go: `./` = module root; Kotlin: package names; `/...` = subtree). Required on every run; frozen — only a human edits it. |
+| `--no-lint` | Go/Kotlin: without `--edges`, skip the map; edges and structure not checked (printed). Refused under `--strict`. |
 
 ## Feature Map
 
@@ -111,7 +111,7 @@ The gate (`check_go_edges.py` for Go, `check_kotlin_structure.py` for Kotlin) fa
 
 One package per component applies in any language; Go and Kotlin have the mechanical check.
 
-Optional: copy `templates/go/golangci.yml` to `.golangci.yml` at your repo root to add `golangci-lint` to the gate (stored without the dot so skill installers keep it).
+Optional: copy `templates/go/golangci.yml` to `.golangci.yml` at your repo root to add `golangci-lint` to the gate (stored without the dot so skill installers keep it). Without the binary installed, the gate falls back to `go vet` and skips the complexity caps.
 
 ## Repo Structure
 
@@ -138,6 +138,7 @@ skills/            # github.com/dnatag/skills
 
 ## Changelog
 
+- **1.4.1** — Review hardening (from a codex audit): verification fails closed — a package that exits nonzero with passing tests (crashed `TestMain`), a cargo run with no reported failure, and skipped-only targets under `--strict` all fail now. `--strict` requires `--base`, refuses `--no-lint`, and needs at least one executed passing test. The map is frozen on every run: only a human edits it, between slices; a changed map fails with instructions. Skipped→failing tests now count against the red budget. `--rename` validates identifiers and is printed. go.work: the gate refuses a target spanning modules and surfaces `go list` load errors. Docs state the heuristic limits (line ratchet, effect deny-list, Port counting, Kotlin advisory scan) and fix the sibling-import and bootstrap contradictions.
 - **1.4.0** — The map gate also runs for Kotlin (`verify_component.sh kotlin com.acme.checkout --edges <map>`, `check_kotlin_structure.py`): same laws, package names in the map, test source sets ignored, no toolchain needed. It checks structure only; no Gradle test gate yet. Map and Port/interface changes require a human — the agent proposes them in a Seam Escalation. `seamloop-v1.1.0` tag dropped.
 - **1.3.0** — Phase 0 feature map: a new feature is a cluster of one-package components, written as a map the Go gate reads on every run (`feature`, `component` and `effect` lines). It fails on an unmapped target, an undeclared package, a feature without a core, an effect or adapter inside a core or facade, and more than 3 Ports. `--strict` also requires every declared component to exist. golangci is optional.
 - **1.2.0** — One vertical slice per run; witnessed locks and a decision rule; Phase 2 test ratchet replaces the file freeze; red budget, review bar, third-failure stop; Go edge check without golangci.

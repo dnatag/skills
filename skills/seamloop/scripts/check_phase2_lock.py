@@ -113,6 +113,7 @@ class Run:
         self.status: dict[str, str] = {}
         self.output: dict[str, list[str]] = {}
         self.build_failed: dict[str, str] = {}  # package/crate -> output tail
+        self.pkg_fail: set[str] = set()  # packages that failed with passing tests: crashed harness
         self.env_error: str = ""
 
 
@@ -154,12 +155,18 @@ def run_go(cwd: str, pkg: str) -> Run:
             run.output.setdefault(key, []).append(ev.get("Output", ""))
         elif action in ("pass", "fail", "skip"):
             run.status[key] = action
-    for p in pkg_fail - seen_pkgs:
+    no_compile = pkg_fail - seen_pkgs
+    for p in no_compile:
         # Package failed with no test events: it did not compile (or TestMain died).
         tail = "".join(build_out.get(p, []) + build_out.get(f"{p} [{p}.test]", []))
         run.build_failed[p] = tail[-3000:] or proc.stderr[-3000:]
-    if proc.returncode != 0 and events == 0:
-        run.env_error = (proc.stderr or proc.stdout)[-3000:]
+    run.pkg_fail = pkg_fail & seen_pkgs
+    explained = no_compile or run.pkg_fail or any(s == "fail" for s in run.status.values())
+    if proc.returncode != 0 and not explained:
+        run.env_error = (
+            "go test exited nonzero but reported no failing test or package "
+            "(crashed harness?):\n" + (proc.stderr or proc.stdout)[-2000:]
+        )
     return run
 
 
@@ -202,8 +209,11 @@ def run_rust(cwd: str, component: str, target_dir: str) -> Run:
             )
     for crate_name in RUST_COMPILE_FAIL.findall(proc.stdout):
         run.build_failed[crate_name] = proc.stdout[-3000:]
-    if proc.returncode != 0 and tests_seen == 0 and not run.build_failed:
-        run.env_error = proc.stdout[-3000:]
+    failing = any(s == "fail" for s in run.status.values())
+    if proc.returncode != 0 and not failing and not run.build_failed:
+        run.env_error = (
+            "cargo test exited nonzero but reported no failing test:\n" + proc.stdout[-2000:]
+        )
     if proc.returncode != 0:
         run.output["<cargo>"] = [proc.stdout[-3000:]]
     return run
@@ -431,6 +441,9 @@ def ratchet(args, root: str, prefix: str) -> list[str]:
     for name, tail in run.build_failed.items():
         errors.append(f"does not compile: {name}\n      " + tail.strip().replace("\n", "\n      ")[-2500:])
     broken = set(run.build_failed)
+    for name in sorted(run.pkg_fail):
+        errors.append(f"package failed without a failing test (harness or TestMain exit): {name}")
+        broken.add(name)
 
     red_now = leaves(t for t, s in cur.items() if s == "fail")
     if not cur and not broken:
@@ -459,6 +472,8 @@ def ratchet(args, root: str, prefix: str) -> list[str]:
                 errors.append(f"locked test no longer passes ({cur[tid]}): {tid}")
 
         renames = [tuple(r.split("=", 1)) for r in args.rename]
+        for old, new in renames:
+            print(f"[seamloop]   rename: {old} -> {new} (locked test bodies rewritten)")
         cur_bodies, _ = bodies_for(cwd, args.lang, args.target, list(snap["bodies"]))
         for tid, body in snap["bodies"].items():
             now = cur_bodies.get(tid)
@@ -471,7 +486,7 @@ def ratchet(args, root: str, prefix: str) -> list[str]:
                 errors.append(f"locked test body changed: {tid}\n      {problem}")
 
         base_red = {t for t, s in base.items() if s == "fail"}
-        new_red = red_now - set(base)
+        new_red = red_now - base_red
         turned_green = leaves(t for t in base_red if cur.get(t) == "pass")
         print(
             f"[seamloop]   locked={len(locked)} red_now={len(red_now)} "
@@ -483,7 +498,9 @@ def ratchet(args, root: str, prefix: str) -> list[str]:
                 f"turned green (cap {args.max_new_red}): {', '.join(sorted(new_red))}"
             )
     if args.strict and (red_now or broken):
-        errors.append(f"--strict: {len(red_now)} red test(s), {len(broken)} not compiling; nothing merged is red")
+        errors.append(f"--strict: {len(red_now)} red test(s), {len(broken)} broken; nothing merged is red")
+    if args.strict and not broken and not any(s == "pass" for s in cur.values()):
+        errors.append("--strict: no passing test was executed for this target (skipped-only or empty)")
 
     for tid in sorted(red_now)[:10]:
         print(f"[seamloop]   RED {tid}")
@@ -500,6 +517,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Phase 2 frozen globs + test ratchet.")
     ap.add_argument("--lang", choices=["go", "rust"], required=True)
     ap.add_argument("--target", required=True, help="Go package path (./internal/x) or Rust component name.")
+    ap.add_argument("--edges", help="the map file; frozen on every run — only a human edits it.")
     ap.add_argument("--base", help="Slice lock SHA; check commits base..HEAD and ratchet against it.")
     ap.add_argument("--lock", action="append", default=[], help="Extra frozen glob (repeatable). Name its witness.")
     ap.add_argument("--rename", action="append", default=[], metavar="OLD=NEW",
@@ -509,11 +527,26 @@ def main() -> int:
     args = ap.parse_args()
     if any("=" not in r for r in args.rename):
         die("--rename takes OLD=NEW")
+    ident = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+    for r in args.rename:
+        old, new = r.split("=", 1)
+        if not (ident.match(old) and ident.match(new)):
+            die(f"--rename takes identifiers as OLD=NEW, got: {r}")
 
     root = git("rev-parse", "--show-toplevel").strip()
     prefix = git("rev-parse", "--show-prefix").strip()
 
-    errors = [f"frozen file changed: {p}" for p in check_frozen(root, args.base, args.lock)]
+    edge_rel = os.path.relpath(os.path.abspath(args.edges), root) if args.edges else None
+    patterns = args.lock + ([args.edges] if args.edges else [])
+    errors = []
+    for p in check_frozen(root, args.base, patterns):
+        if edge_rel and p == edge_rel:
+            errors.append(
+                f"the map changed ({args.edges}): only a human edits the map — commit the "
+                "approved map, then set a fresh --base for the next slice"
+            )
+        else:
+            errors.append(f"frozen file changed: {p}")
     errors += ratchet(args, root, prefix)
 
     if errors:
