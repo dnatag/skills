@@ -3,11 +3,13 @@ set -euo pipefail
 
 usage() {
   cat >&2 <<USAGE
-Usage: $0 <rust|go> <component|package-path> [options]
+Usage: $0 <rust|go|kotlin> <component|package-path> [options]
 
   rust: <component> is the module name (tests: <component>::, <component>_integration).
   go:   a package path such as ./internal/checkout/order, or a bare name, which
         means ./internal/<name>.
+  kotlin: a package prefix such as com.acme.checkout. Structure gate only: no
+        test ratchet or linter runs for Kotlin yet.
 
 Options:
   --base SHA        Slice lock commit. Frozen globs are checked from SHA..HEAD,
@@ -17,11 +19,13 @@ Options:
   --rename OLD=NEW  Identifier renamed in this run, repeatable; applied to
                     locked test bodies before comparing.
   --max-new-red N   Red budget cap (default 5).
-  --strict          Pre-merge: zero red tests, and every declared component built.
-  --edges FILE      Go: the seamloop map (feature structure + allowed import
-                    edges, check_go_edges.py). Required on every run.
-  --no-lint         Go: without --edges, skip the map; import edges and feature
-                    structure NOT checked.
+  --strict          Pre-merge: zero red tests and every declared component built.
+                    Requires --base and --edges; --no-lint is refused.
+  --edges FILE      Go and Kotlin: the seamloop map (feature structure + allowed
+                    import edges, check_go_edges.py / check_kotlin_structure.py).
+                    Required on every run. Frozen: only a human edits it.
+  --no-lint         Go/Kotlin: without --edges, skip the map — refused under
+                    --strict.
 USAGE
   exit 2
 }
@@ -33,11 +37,14 @@ TARGET="$2"
 shift 2
 LOCK_ARGS=()
 EDGES=""
+BASE=""
 STRICT=0
 NO_LINT=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --base|--lock|--rename|--max-new-red)
+    --base)
+      [[ $# -lt 2 ]] && usage; BASE="$2"; LOCK_ARGS+=("$1" "$2"); shift 2 ;;
+    --lock|--rename|--max-new-red)
       [[ $# -lt 2 ]] && usage; LOCK_ARGS+=("$1" "$2"); shift 2 ;;
     --edges) [[ $# -lt 2 ]] && usage; EDGES="$2"; shift 2 ;;
     --strict) LOCK_ARGS+=("$1"); STRICT=1; shift ;;
@@ -48,8 +55,14 @@ done
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+if [[ "$STRICT" -eq 1 && -z "$BASE" ]]; then
+  echo "[seamloop] --strict needs --base: strict is measured against the slice commit." >&2
+  exit 2
+fi
+
 case "$LANG" in
   rust) LOCK_TARGET="$TARGET" ;;
+  kotlin) LOCK_TARGET="$TARGET" ;;
   go)
     if [[ "$TARGET" == */* || "$TARGET" == .* ]]; then
       LOCK_TARGET="${TARGET%/}"
@@ -58,12 +71,17 @@ case "$LANG" in
       LOCK_TARGET="./internal/${TARGET}"
     fi
     ;;
-  *) echo "Unsupported language: ${LANG}. Expected 'rust' or 'go'." >&2; exit 2 ;;
+  *) echo "Unsupported language: ${LANG}. Expected 'rust', 'go' or 'kotlin'." >&2; exit 2 ;;
 esac
 
-echo "[seamloop] 1/2 Frozen globs, test ratchet and red budget (Scale 1 + Scale 2 tests)..."
-python3 "${SCRIPT_DIR}/check_phase2_lock.py" --lang "$LANG" --target "$LOCK_TARGET" \
-  ${LOCK_ARGS[@]+"${LOCK_ARGS[@]}"}
+if [[ "$LANG" == "kotlin" ]]; then
+  echo "[seamloop] 1/2 SKIPPED for Kotlin: no test ratchet yet (structure gate only)."
+else
+  echo "[seamloop] 1/2 Frozen globs (incl. the map), test ratchet and red budget..."
+  [[ -n "$EDGES" ]] && LOCK_ARGS+=("--edges" "$EDGES")
+  python3 "${SCRIPT_DIR}/check_phase2_lock.py" --lang "$LANG" --target "$LOCK_TARGET" \
+    ${LOCK_ARGS[@]+"${LOCK_ARGS[@]}"}
+fi
 
 has_golangci_config() {
   local f
@@ -87,6 +105,10 @@ case "$LANG" in
       echo "[seamloop] 2/2 Go structural gate (no golangci: go vet, then the map)..."
       go vet "${PKG}/..."
     fi
+    if [[ "$STRICT" -eq 1 && -z "$EDGES" ]]; then
+      echo "[seamloop] 2/2 FAIL: --strict requires the map (--edges FILE); --no-lint cannot skip it." >&2
+      exit 1
+    fi
     if [[ -n "$EDGES" ]]; then
       MAP_ARGS=("$EDGES")
       if [[ "$STRICT" -eq 1 ]]; then MAP_ARGS+=(--strict); fi
@@ -97,6 +119,25 @@ case "$LANG" in
       echo "[seamloop] 2/2 FAIL: no map. Go needs --edges FILE on every run." >&2
       echo "  It holds the feature map (feature, component and effect lines) and the" >&2
       echo "  allowed import edges; see check_go_edges.py. --no-lint skips it and says so." >&2
+      exit 1
+    fi
+    ;;
+  kotlin)
+    echo "[seamloop] 2/2 Kotlin structural gate (feature map only; tests and linters NOT run)..."
+    if [[ "$STRICT" -eq 1 && -z "$EDGES" ]]; then
+      echo "[seamloop] 2/2 FAIL: --strict requires the map (--edges FILE); --no-lint cannot skip it." >&2
+      exit 1
+    fi
+    if [[ -n "$EDGES" ]]; then
+      MAP_ARGS=("$EDGES")
+      if [[ "$STRICT" -eq 1 ]]; then MAP_ARGS+=(--strict); fi
+      python3 "${SCRIPT_DIR}/check_kotlin_structure.py" "$LOCK_TARGET" "${MAP_ARGS[@]}"
+    elif [[ "$NO_LINT" -eq 1 ]]; then
+      echo "[seamloop] 2/2 MAP SKIPPED: --no-lint; feature structure NOT checked."
+    else
+      echo "[seamloop] 2/2 FAIL: no map. Kotlin needs --edges FILE on every run." >&2
+      echo "  It holds the feature map (feature, component and effect lines) and the" >&2
+      echo "  allowed import edges; see check_kotlin_structure.py." >&2
       exit 1
     fi
     ;;

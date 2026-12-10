@@ -15,5 +15,8 @@ passing Scale 3 live evals.
    - Normalize non-deterministic UUIDs to fixed fixture IDs.
 4. **Commit as Golden Cassette:** Save under `<component>/cassettes/<case>.json`
    with a header recording `model`, `prompt_sha`, and `captured_date`.
-5. **Re-verify Scale 2:** Run `verify_component.sh` to confirm all deterministic
+5. **Human gate:** cassettes are frozen — the refresh commit is a lock change
+   only the human approves. Commit it, then set a fresh `--base` for the next
+   verification.
+6. **Re-verify Scale 2:** Run `verify_component.sh` to confirm all deterministic
    component integration tests pass against the refreshed cassettes.

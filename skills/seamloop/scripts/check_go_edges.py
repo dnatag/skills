@@ -55,7 +55,8 @@ EFFECT_TREES = ("os", "net/http", "syscall", "database/sql", "log/syslog", "runt
 EFFECT_ONLY = ("C", "net", "net/rpc", "net/smtp", "database/driver", "plugin")
 
 PORT = re.compile(r"^\s*type\s+(\w+)(?:\[[^\]]*\])?\s+interface\b", re.M)
-LIST = '{{.ImportPath}}\t{{.Dir}}\t{{join .GoFiles ","}}\t{{join .CgoFiles ","}}\t{{join .Imports " "}}'
+LIST = '{{.ImportPath}}\t{{.Dir}}\t{{join .GoFiles ","}}\t{{join .CgoFiles ","}}\t{{join .Imports " "}}{{if .Error}}\tERR:{{.Error.Err}}{{end}}'
+LOAD_ERRORS: list[str] = []
 
 
 def die(msg: str) -> None:
@@ -82,11 +83,13 @@ class Package:
 def packages(pattern: str) -> list[Package]:
     """Packages under a pattern; ones that fail to load are listed with what is known."""
     proc = subprocess.run(
-        ["go", "list", "-e", "-f", LIST, pattern], capture_output=True, text=True, check=False
+        ["go", "list", "-e", "-race", "-f", LIST, pattern], capture_output=True, text=True, check=False
     )
     found = []
     for line in proc.stdout.splitlines():
-        imp, d, gofiles, cgofiles, imports = (line.split("\t") + [""] * 5)[:5]
+        imp, d, gofiles, cgofiles, imports, err = (line.split("\t") + [""] * 6)[:6]
+        if err.startswith("ERR:"):
+            LOAD_ERRORS.append(f"{imp}: {err[4:]}")
         files = [f for f in gofiles.split(",") if f] + [f for f in cgofiles.split(",") if f]
         found.append(Package(imp, d, files, imports.split()))
     return found
@@ -287,21 +290,31 @@ def main() -> int:
         pkg = pkg[:-4] or "."
 
     # The target's own module (go list -m alone lists every go.work module).
-    mods = go("list", "-f", "{{with .Module}}{{.Path}}{{end}}", f"{pkg}/...").split()
+    mods = sorted({m for m in go("list", "-e", "-f", "{{with .Module}}{{.Path}}{{end}}", f"{pkg}/...").split() if m})
     if not mods:
         print(f"[seamloop] {pkg} is not in a Go module", file=sys.stderr)
+        return 2
+    if len(mods) > 1:
+        print(f"[seamloop] {pkg} spans multiple modules ({', '.join(mods)}): run the gate per "
+              "module — one map file per module", file=sys.stderr)
         return 2
     module = mods[0]
     m = load_map(args.map, module)
     target = expand_one("./", module, "") if pkg == "." else expand_one(pkg, module, "")
 
     errors = edge_errors(pkg, module, m) + structure_errors(m, module, target, args.strict)
+    for e in sorted(set(LOAD_ERRORS)):
+        if args.strict:
+            errors.append(f"failed to load package: {e}")
+        else:
+            print(f"[seamloop]   WARNING: failed to load package: {e}")
     if errors:
         print("[seamloop] MAP VIOLATION (feature structure or import edges):")
         for e in errors:
             print(f"  - {e}")
-        print("\nFix the structure or the map, not the gate. If a witnessed lock must change, "
-              "STOP and emit a Seam Escalation (contract mismatch).")
+        print("\nFix the code, not the gate. A map or Port/interface change is a human "
+              "decision: STOP and emit a Seam Escalation (contract mismatch) with the "
+              "proposed diff.")
         return 1
     print(f"[seamloop] Feature structure and dependency edges OK ({args.map}).")
     return 0
