@@ -1,6 +1,6 @@
 # seamloop
 
-Multi-scale verification, closed-loop feedback, and mechanical architectural guardrails for AI-assisted **Rust** and **Go** development.
+Multi-scale verification, closed-loop feedback, and mechanical architectural guardrails for AI-assisted **Rust** and **Go** development. A new feature is mapped into components first, one package each; the map is enforced in Go.
 
 `seamloop` pairs cleanly with [`mattpocock/skills`](https://github.com/mattpocock/skills) (`codebase-design` and `improve-codebase-architecture`)—using deep-module seam design as the vocabulary while enforcing a 4-scale verification pyramid, one vertical slice per run, witnessed locks with a test ratchet, Seam Escalations, and cassette refreshes.
 
@@ -37,10 +37,11 @@ npx skills update seamloop
 
 ## How a Run Works
 
-1. **Phase 1 — Slice contract.** Pick one vertical slice. Before code, fix only effect authority, the replay point, named security invariants and at most 3 skeleton cases (≤3 Ports, ~10 cases per gate). A human gate is needed only for external-consumer contracts, LLM Ports and lock changes. Commit; that SHA is the slice's `--base`.
-2. **Phase 2 — Implement under the ratchet.** Run `verify_component.sh` on every iteration. Tests that passed at `--base` must keep existing, passing and keeping every line of their body; red tests and helpers stay free to change. A run may add no more new red tests than it turns green (max 5).
-3. **Phase 3 — Cassette refresh**, only when prompts, models or tool schemas change.
-4. **Hard stop** after the third failed fix, on a contract mismatch, or on an SRP smell: emit a Seam Escalation.
+1. **Phase 0 — Feature map.** A feature is a cluster of components; a flat list of files in one package is not structure. Split it into `core`, `adapter`, `facade` (and a `wire` composition root), one package each under one root, and write the map. Order: cores, adapters, facade, wiring. The map is not a lock: nothing is frozen and no test is written up front.
+2. **Phase 1 — Slice contract.** Pick the next component as one vertical slice. Before code, fix only effect authority, the replay point, named security invariants and at most 3 skeleton cases (≤3 Ports, ~10 cases per gate). A human gate is needed only for external-consumer contracts, LLM Ports and lock changes. Commit; that SHA is the slice's `--base`.
+3. **Phase 2 — Implement under the ratchet.** Run `verify_component.sh` on every iteration. Tests that passed at `--base` must keep existing, passing and keeping every line of their body; red tests and helpers stay free to change. A run may add no more new red tests than it turns green (max 5).
+4. **Phase 3 — Cassette refresh**, only when prompts, models or tool schemas change.
+5. **Hard stop** after the third failed fix, on a contract mismatch, or on an SRP smell: emit a Seam Escalation.
 
 Every lock names its witness (an outside consumer, an effect, or a security invariant). See [`SKILL.md`](skills/seamloop/SKILL.md) for the decision rule and review bar.
 
@@ -49,7 +50,7 @@ Every lock names its witness (an outside consumer, an effect, or a security inva
 ```bash
 SL=path/to/skills/seamloop/scripts
 
-# Go: package path (or a bare name for ./internal/<name>)
+# Go: the feature root or one component's package path (a bare name means ./internal/<name>)
 $SL/verify_component.sh go ./internal/checkout/order --base <slice-sha> --edges .seamloop-edges
 
 # Rust: component (module) name
@@ -65,11 +66,37 @@ $SL/verify_component.sh go ./internal/checkout/order --base <slice-sha> --edges 
 | `--lock GLOB` | Extra frozen glob (e.g. a witnessed `ports.go`). Linter configs and cassettes are always frozen. |
 | `--rename OLD=NEW` | An identifier renamed this run; applied to locked test bodies before comparing. |
 | `--max-new-red N` | Red budget cap (default 5). |
-| `--strict` | Pre-merge: zero red tests. |
-| `--edges FILE` | Go: allowed module-internal imports, one `<importer> <imported>` per line (`./` = module root, `/...` = subtree). Required when there is no golangci config. |
-| `--no-lint` | Go without golangci: `go vet` only, edges not checked (printed). |
+| `--strict` | Pre-merge: zero red tests, and every declared component has code. |
+| `--edges FILE` | Go: the feature map (`feature`, `component` and `effect` lines) plus the allowed module-internal imports, one `<importer> <imported>` per line (`./` = module root, `/...` = subtree). Required on every run. |
+| `--no-lint` | Go: without `--edges`, skip the map; edges and structure not checked (printed). |
 
-For a golangci gate, copy `templates/go/golangci.yml` to `.golangci.yml` at your repo root (stored without the dot so skill installers keep it).
+## Feature Map
+
+A new feature is a cluster of components, one package each. The map is the file passed as `--edges FILE`; the Go gate fails without it. Several features may share one root (a flat `internal/`); each declares its own components.
+
+```text
+feature checkout ./internal/checkout              # a feature and its root
+component ./internal/checkout/cart     core       # decisions, parsers, state machines
+component ./internal/checkout/payments adapter    # owns one effect
+component ./internal/checkout/order    facade     # composes cores through Ports it owns
+effect github.com/openai/openai-go               # only adapters may import this
+
+./internal/checkout/order ./internal/checkout/cart   # allowed import edge: importer imported
+./internal/checkout/payments/... ./internal/checkout/order
+```
+
+| Kind | May import | Port interfaces |
+| :--- | :--- | :--- |
+| `core` | no effect, no adapter, no facade | at most 3 |
+| `facade` | no effect, no adapter | at most 3 |
+| `adapter` | anything on an allowed edge | |
+| `wire` | anything on an allowed edge | |
+
+`check_go_edges.py` fails when the target is under no feature; when a package with code under a feature root is not a declared component; when a feature has no `core` or `facade`; when a `core` or `facade` imports an effect (`os`, `net/http`, `database/sql`, an `effect` line), an `adapter` or a `wire`, or a `core` imports a `facade`; when a `core` or `facade` has more than 3 interfaces; or when an import is not an allowed edge.
+
+One package per component applies in any language; only Go has the mechanical check.
+
+Optional: copy `templates/go/golangci.yml` to `.golangci.yml` at your repo root to add `golangci-lint` to the gate (stored without the dot so skill installers keep it).
 
 ## Repo Structure
 
@@ -83,7 +110,7 @@ skills/            # github.com/dnatag/skills
         ├── references/
         │   └── cassette-refresh.md
         ├── scripts/
-        │   ├── check_go_edges.py      # Go import allow-list
+        │   ├── check_go_edges.py      # Go feature map: structure + import edges
         │   ├── check_phase2_lock.py   # frozen globs + test ratchet + red budget
         │   └── verify_component.sh    # Phase 2 entry point
         └── templates/
@@ -95,5 +122,6 @@ skills/            # github.com/dnatag/skills
 
 ## Changelog
 
+- **1.3.0** — Phase 0 feature map: a new feature is a cluster of one-package components, written as a map the Go gate reads on every run (`feature`, `component` and `effect` lines). It fails on an unmapped target, an undeclared package, a feature without a core, an effect or adapter inside a core or facade, and more than 3 Ports. `--strict` also requires every declared component to exist. golangci is optional.
 - **1.2.0** — One vertical slice per run; witnessed locks and a decision rule; Phase 2 test ratchet replaces the file freeze; red budget, review bar, third-failure stop; Go edge check without golangci.
 - **1.1.0** — Lock check covers commits (`--base`) and untracked files; Go package paths; non-LLM Scale 3; injectable timeouts. Tag: `seamloop-v1.1.0`.

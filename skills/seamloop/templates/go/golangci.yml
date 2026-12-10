@@ -1,11 +1,12 @@
 # Copy to your Go repo root as `.golangci.yml` (stored without the dot so skill installers keep it).
-# Enforces SRP, complexity caps, and cross-component isolation via depguard.
+# Enforces SRP and complexity caps. Effect isolation is not tied to a directory
+# here: the seamloop map enforces it, where adapters are declared
+# (`component <pkg> adapter`, `effect <import>`; see check_go_edges.py).
 
 version: "2"
 
 linters:
   enable:
-    - depguard
     - funlen
     - gocognit
     - cyclop
@@ -17,16 +18,3 @@ linters:
       min-complexity: 15
     cyclop:
       max-complexity: 12
-    depguard:
-      rules:
-        no-direct-llm-sdk-in-core:
-          files:
-            - "**/internal/**"
-            - "!**/internal/adapters/**"
-          deny:
-            - pkg: "github.com/openai/openai-go"
-              desc: "LLM SDKs must stay behind a Port in internal/adapters/."
-            - pkg: "github.com/anthropics/anthropic-sdk-go"
-              desc: "LLM SDKs must stay behind a Port in internal/adapters/."
-            - pkg: "google.golang.org/genai"
-              desc: "LLM SDKs must stay behind a Port in internal/adapters/."
