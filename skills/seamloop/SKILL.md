@@ -1,14 +1,16 @@
 ---
 name: seamloop
-version: 1.2.0
+version: 1.3.0
 description: >
-  Enforce component-level SRP seams, deterministic integration testing,
-  witnessed locks with a Phase 2 test ratchet, Seam Escalation stop conditions,
-  and Scale 3-to-Scale 2 LLM cassette refresh loops in Rust workspaces and Go
-  repositories. Use when designing or refactoring a subcomponent, wrapping
-  embedded LLM/agent logic behind Ports, setting up component integration
-  harnesses, or running scoped evals. Do NOT use for one-line bug fixes,
-  documentation edits, or standalone scripts.
+  Map a new feature into components with seams, one package per component,
+  then enforce component-level SRP with deterministic integration testing,
+  witnessed locks and a Phase 2 test ratchet, Seam Escalation stop conditions,
+  and Scale 3-to-Scale 2 LLM cassette refresh loops. The structure rule holds
+  in any language (Go, Kotlin, Rust); the verify scripts run in Go and Rust.
+  Use when building a new feature, designing or refactoring a subcomponent,
+  wrapping embedded LLM/agent logic behind Ports, setting up component
+  integration harnesses, or running scoped evals. Do NOT use for one-line bug
+  fixes, documentation edits, or standalone scripts.
 ---
 
 # seamloop — Multi-Scale Agentic Verification
@@ -25,8 +27,8 @@ design baseline, and enforce execution mechanically through the phases below.
 2. **Scale 2 — Subcomponent Seam (Primary AI Loop):** One SRP subcomponent
    wired to faked or replayed Ports (including `LlmProvider`, `ToolRunner`,
    `StateStore`). Verify in milliseconds with deterministic component
-   integration tests and a structural gate (`clippy`; `golangci-lint`, or
-   `go vet` plus a dependency-edge check).
+   integration tests and a structural gate (`clippy`; in Go `go vet` or
+   `golangci-lint`, plus the feature map).
 3. **Scale 3 — Agentic Cluster & Live Evals:** 2–4 real components + one
    isolated live LLM call. Run only when prompts, models, or tool schemas
    change. Promote verified live traces down to Scale 2 cassettes
@@ -40,17 +42,73 @@ design baseline, and enforce execution mechanically through the phases below.
 
 ## Operating Phases
 
-Build **one vertical slice per run**: one path through Ports, core and adapter
-that ends green. Do not lock a whole multi-component harness up front.
+A **feature** is a cluster of components; a **slice** is one of them. Map the
+cluster first (Phase 0), then build **one vertical slice per run**: one path
+through Ports, core and adapter that ends green. The map is neither a lock nor
+a harness: nothing is frozen and no test is written before its own slice.
+
+### Phase 0 — Feature Map
+Run once per new feature, before the first slice. For an existing feature, the
+same map records the components it has today and the ones to split out.
+
+**A flat list of files is not structure.** `ports.go`, `core.go`, `runner.go`
+and `store.go` in one package, or a dozen `.kt` files in one Kotlin package,
+is still one component holding every responsibility.
+
+1. **Split by responsibility.** Name each component and the one thing it owns:
+   - **core**: decisions, parsers, state machines. Imports no effect (anything
+     that reaches outside the process: files, processes, sockets, storage, a
+     remote API).
+   - **adapter**: one effect (process, socket, store, LLM SDK).
+   - **facade**: composes cores through Ports it owns; the feature's small
+     interface to the app.
+   - **wire**: the composition root. Builds adapters and injects them; no
+     decisions of its own.
+2. **One package per component.** A new feature that touches an effect is at
+   least a core and an adapter, and an adapter never shares a package with the
+   component that consumes it. Put the components side by side under one
+   root, in the repo's layout: `internal/<feature>/{...}` or
+   `src/main/kotlin/com/acme/<feature>/{...}`. In
+   Rust, one module per component (`src/<component>/`).
+3. **Write the map**: the file the Go gate reads (`--edges FILE`).
+   ```text
+   feature checkout ./internal/checkout
+   component ./internal/checkout/cart     core
+   component ./internal/checkout/payments adapter
+   component ./internal/checkout/order    facade
+   effect github.com/openai/openai-go       # only adapters may import it
+
+   ./internal/checkout/order ./internal/checkout/cart    # allowed import edges
+   ./internal/checkout/payments/... ./internal/checkout/order
+   ```
+4. **Order the slices**: cores, then adapters, then the facade, then wiring.
+   Each is its own Phase 1–2 run with its own `--base`. Commit the map with
+   the first slice's contract. No human gate.
+
+**The gate reads the map.** In Go, `verify_component.sh` needs `--edges FILE`
+on every run and fails on:
+- a target under no feature in the map;
+- a package with code under a feature root that is not a declared component;
+- a feature with no `core` or `facade`;
+- a `core` or `facade` that imports an effect (`os`, `net/http`,
+  `database/sql`, an `effect` line), an `adapter` or a `wire`, or a `core`
+  that imports a `facade`;
+- a `core` or `facade` with more than 3 Port interfaces;
+- an import edge the map does not allow.
+
+With `--strict` every declared component must also have code. No other
+language has a map check yet (Rust, Kotlin): read the map against the tree
+before each commit, and say that the gate did not run.
 
 ### Phase 1 — Slice Contract
-1. Identify the single SRP responsibility below the crate (`src/<component>/`)
-   or Go package (e.g. `internal/<component>/`).
+1. Pick the next component from the feature map and name its single SRP
+   responsibility. One slice is one package (Go, Kotlin) or module (Rust).
 2. Define minimal **Port traits/interfaces** (1–3 methods). Never leak concrete
    LLM SDK or HTTP client types across the seam.
    - **Rust:** Keep internals private; expose only the facade struct and Port
      traits via `pub(crate)` or `pub` on `mod.rs`.
-   - **Go:** Define consumer-owned interfaces inside the component package.
+   - **Go:** Define consumer-owned interfaces inside the component package, so
+     it never imports an adapter.
 3. Before any code, fix **only**:
    - **Effect authority:** for each effect Port, its allowed inputs, secrets
      and cancellation.
@@ -89,26 +147,27 @@ and private signatures stay changeable together with their callers.
   `--lock`, and only with a witness.
 - **Verification command (run on every iteration):**
   ```bash
-  ./skills/seamloop/scripts/verify_component.sh <rust|go> <component|pkg-path> --base <slice-sha> [--edges FILE]
+  ./skills/seamloop/scripts/verify_component.sh rust <component> --base <slice-sha>
+  ./skills/seamloop/scripts/verify_component.sh go <pkg-path> --base <slice-sha> --edges <map>
   ```
   This runs the target's tests at `<slice-sha>` in a temporary worktree
   (cached), runs them again in the working tree, enforces the ratchet, the
   frozen globs and the red budget, then the structural gate. For Go, pass a
-  package path (e.g. `./internal/checkout/order`) when the component is not under
-  `./internal/`. Without golangci, the gate is `go vet` plus
-  `--edges FILE` (allowed module-internal imports, see
-  `scripts/check_go_edges.py`); `--no-lint` drops the edge check and says so.
-  Before merge add `--strict`: nothing merged is red.
+  package path (e.g. `./lib/checkout/order`) when the component is not under
+  `./internal/`, and `--edges FILE` (the map) on every run: without it the
+  gate fails, unless `--no-lint` skips the map and says so. `golangci-lint`
+  runs too when the repo has a config, else `go vet`. Before merge add
+  `--strict`: nothing merged is red and every declared component has code.
 - **Extract a seam only when:** the SRP smell or a contract mismatch fires
   (Hard Stop 2–3), a third copy of the same code appears, or a component gains
-  a second reason to change. Check dependency edges on every run: Go via
-  golangci `depguard` or `--edges FILE` (verify fails without one of them,
-  unless `--no-lint`); Rust has no edge check yet, so review `use` lines.
+  a second reason to change. A new seam is a new component on the map, in its
+  own package.
 
 ### Run Budgets
 - **Red cap:** a run adds no more new red cases than it turns green, and at
   most about 5 (`--max-new-red`). Nothing merged is red (`--strict`).
 - **Gate size cap:** at most 3 Ports and about 10 cases per gate (Phase 1).
+  In Go the map counts the Port interfaces of a `core` or `facade`.
 
 ### Review Bar
 A review finding **blocks** only for: wire meaning, a security property, a
@@ -135,10 +194,10 @@ occur during Phase 2:
    test, a frozen glob), widening visibility, or importing a sibling component
    directly.
 3. **SRP smell:** A single component integration test requires **more than 3
-   faked Ports** or takes **longer than 100ms** (signals the component must be
-   split before continuing). Adapters that own OS processes or sockets are
-   tested against real stubs outside the 100ms Scale 2 budget; make their
-   timeouts injectable so tests stay fast.
+   faked Ports** (in Go the map fails first) or takes **longer than 100ms**
+   (signals the component must be split before continuing). Adapters that own
+   OS processes or sockets are tested against real stubs outside the 100ms
+   Scale 2 budget; make their timeouts injectable so tests stay fast.
 
 Emit this exact report and wait for human approval:
 
@@ -164,3 +223,5 @@ Emit this exact report and wait for human approval:
   avoid a Seam Escalation.
 - Never bypass `clippy` or `golangci-lint` with `#[allow(...)]` or `//nolint`
   without explicit human sign-off.
+- Never pass the gate by relabelling a package or widening the map: a feature
+  that is one package is not one `adapter`. Add a component instead.

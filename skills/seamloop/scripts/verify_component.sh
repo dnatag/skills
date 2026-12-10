@@ -17,9 +17,11 @@ Options:
   --rename OLD=NEW  Identifier renamed in this run, repeatable; applied to
                     locked test bodies before comparing.
   --max-new-red N   Red budget cap (default 5).
-  --strict          Pre-merge: zero red tests.
-  --edges FILE      Go: allowed module-internal import edges (check_go_edges.py).
-  --no-lint         Go, no golangci config: go vet only, edges NOT checked.
+  --strict          Pre-merge: zero red tests, and every declared component built.
+  --edges FILE      Go: the seamloop map (feature structure + allowed import
+                    edges, check_go_edges.py). Required on every run.
+  --no-lint         Go: without --edges, skip the map; import edges and feature
+                    structure NOT checked.
 USAGE
   exit 2
 }
@@ -31,13 +33,14 @@ TARGET="$2"
 shift 2
 LOCK_ARGS=()
 EDGES=""
+STRICT=0
 NO_LINT=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --base|--lock|--rename|--max-new-red)
       [[ $# -lt 2 ]] && usage; LOCK_ARGS+=("$1" "$2"); shift 2 ;;
-    --strict) LOCK_ARGS+=("$1"); shift ;;
     --edges) [[ $# -lt 2 ]] && usage; EDGES="$2"; shift 2 ;;
+    --strict) LOCK_ARGS+=("$1"); STRICT=1; shift ;;
     --no-lint) NO_LINT=1; shift ;;
     *) usage ;;
   esac
@@ -78,21 +81,22 @@ case "$LANG" in
   go)
     PKG="$LOCK_TARGET"
     if has_golangci_config && command -v golangci-lint >/dev/null 2>&1; then
-      echo "[seamloop] 2/2 Go structural gate (golangci-lint)..."
+      echo "[seamloop] 2/2 Go structural gate (golangci-lint, then the map)..."
       golangci-lint run "${PKG}/..."
-      [[ -n "$EDGES" ]] && python3 "${SCRIPT_DIR}/check_go_edges.py" "$PKG" "$EDGES"
-    elif [[ -n "$EDGES" ]]; then
-      echo "[seamloop] 2/2 Go structural gate (no golangci): go vet + dependency edges..."
-      go vet "${PKG}/..."
-      python3 "${SCRIPT_DIR}/check_go_edges.py" "$PKG" "$EDGES"
-    elif [[ "$NO_LINT" -eq 1 ]]; then
-      echo "[seamloop] 2/2 LINTER GATE FELL BACK: go vet only; dependency edges NOT checked (--no-lint)."
-      go vet "${PKG}/..."
     else
-      echo "[seamloop] 2/2 FAIL: no Go structural gate (no .golangci.* config or binary, and no --edges FILE)." >&2
-      echo "  Pass --edges FILE (allowed import edges; see check_go_edges.py), or copy the" >&2
-      echo "  skill's templates/go/golangci.yml to .golangci.yml at the repo root." >&2
-      echo "  --no-lint runs go vet alone and skips the edge check." >&2
+      echo "[seamloop] 2/2 Go structural gate (no golangci: go vet, then the map)..."
+      go vet "${PKG}/..."
+    fi
+    if [[ -n "$EDGES" ]]; then
+      MAP_ARGS=("$EDGES")
+      if [[ "$STRICT" -eq 1 ]]; then MAP_ARGS+=(--strict); fi
+      python3 "${SCRIPT_DIR}/check_go_edges.py" "$PKG" "${MAP_ARGS[@]}"
+    elif [[ "$NO_LINT" -eq 1 ]]; then
+      echo "[seamloop] 2/2 MAP SKIPPED: --no-lint; import edges and feature structure NOT checked."
+    else
+      echo "[seamloop] 2/2 FAIL: no map. Go needs --edges FILE on every run." >&2
+      echo "  It holds the feature map (feature, component and effect lines) and the" >&2
+      echo "  allowed import edges; see check_go_edges.py. --no-lint skips it and says so." >&2
       exit 1
     fi
     ;;
