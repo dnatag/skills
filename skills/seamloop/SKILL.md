@@ -1,12 +1,13 @@
 ---
 name: seamloop
-version: 1.3.0
+version: 1.4.0
 description: >
   Map a new feature into components with seams, one package per component,
   then enforce component-level SRP with deterministic integration testing,
   witnessed locks and a Phase 2 test ratchet, Seam Escalation stop conditions,
   and Scale 3-to-Scale 2 LLM cassette refresh loops. The structure rule holds
-  in any language (Go, Kotlin, Rust); the verify scripts run in Go and Rust.
+  in any language (Go, Kotlin, Rust); the map gate runs in Go and Kotlin, and
+  Rust gets the test ratchet.
   Use when building a new feature, designing or refactoring a subcomponent,
   wrapping embedded LLM/agent logic behind Ports, setting up component
   integration harnesses, or running scoped evals. Do NOT use for one-line bug
@@ -28,7 +29,7 @@ design baseline, and enforce execution mechanically through the phases below.
    wired to faked or replayed Ports (including `LlmProvider`, `ToolRunner`,
    `StateStore`). Verify in milliseconds with deterministic component
    integration tests and a structural gate (`clippy`; in Go `go vet` or
-   `golangci-lint`, plus the feature map).
+   `golangci-lint`, plus the feature map; in Kotlin the feature map).
 3. **Scale 3 — Agentic Cluster & Live Evals:** 2–4 real components + one
    isolated live LLM call. Run only when prompts, models, or tool schemas
    change. Promote verified live traces down to Scale 2 cassettes
@@ -70,7 +71,7 @@ is still one component holding every responsibility.
    root, in the repo's layout: `internal/<feature>/{...}` or
    `src/main/kotlin/com/acme/<feature>/{...}`. In
    Rust, one module per component (`src/<component>/`).
-3. **Write the map**: the file the Go gate reads (`--edges FILE`).
+3. **Write the map**: the file the gate reads (`--edges FILE`).
    ```text
    feature checkout ./internal/checkout
    component ./internal/checkout/cart     core
@@ -81,24 +82,38 @@ is still one component holding every responsibility.
    ./internal/checkout/order ./internal/checkout/cart    # allowed import edges
    ./internal/checkout/payments/... ./internal/checkout/order
    ```
-4. **Order the slices**: cores, then adapters, then the facade, then wiring.
-   Each is its own Phase 1–2 run with its own `--base`. Commit the map with
-   the first slice's contract. No human gate.
 
-**The gate reads the map.** In Go, `verify_component.sh` needs `--edges FILE`
-on every run and fails on:
+   In Kotlin the same map uses package names:
+   ```text
+   feature checkout com.acme.checkout
+   component com.acme.checkout.cart     core
+   component com.acme.checkout.payments adapter
+   component com.acme.checkout.order    facade
+   ```
+4. **Order the slices**: cores, then adapters, then the facade, then wiring.
+   Each is its own Phase 1–2 run with its own `--base`. The human reviews and
+   commits the map — it is the feature’s structure decision, and only a human
+   edits it afterwards.
+
+**The gate reads the map.** `verify_component.sh` needs `--edges FILE` on
+every run and fails on:
 - a target under no feature in the map;
 - a package with code under a feature root that is not a declared component;
 - a feature with no `core` or `facade`;
 - a `core` or `facade` that imports an effect (`os`, `net/http`,
-  `database/sql`, an `effect` line), an `adapter` or a `wire`, or a `core`
-  that imports a `facade`;
+  `database/sql`, `java.io`, an `effect` line), an `adapter` or a `wire`, or
+  a `core` that imports a `facade`;
 - a `core` or `facade` with more than 3 Port interfaces;
 - an import edge the map does not allow.
 
-With `--strict` every declared component must also have code. No other
-language has a map check yet (Rust, Kotlin): read the map against the tree
-before each commit, and say that the gate did not run.
+Go and Kotlin run the same laws: Go through `check_go_edges.py` with package
+paths (`verify_component.sh go <pkg-path> --edges <map>`), Kotlin through
+`check_kotlin_structure.py` with package prefixes
+(`verify_component.sh kotlin com.acme.checkout --edges <map>`) — Kotlin
+checks structure only and says that no Gradle gate runs. Rust has no map
+check yet: read the map against the tree before each commit, and say that
+the gate did not run. With `--strict` every declared component must also
+have code.
 
 ### Phase 1 — Slice Contract
 1. Pick the next component from the feature map and name its single SRP
@@ -116,9 +131,10 @@ before each commit, and say that the gate did not run.
    - **Named security invariants** this slice touches.
    - **At most 3 skeleton Scale 2 cases**, red for the right reason.
 4. **Gate size cap:** at most 3 Ports and about 10 cases per gate.
-5. **Human gate (STOP) only for** external-consumer contracts, LLM Ports, and
-   lock changes. Otherwise commit and continue. Record the commit SHA: it is
-   `--base` for every Phase 2 run of this slice.
+5. **Human gate (STOP) only for** external-consumer contracts, LLM Ports, lock
+   changes, and any map or Port/interface change. Otherwise commit and
+   continue. Record the commit SHA: it is `--base` for every Phase 2 run of
+   this slice.
 
 ### Locks and Witnesses
 Every lock names its **witness**: a consumer outside this commit, an effect,
@@ -161,7 +177,8 @@ and private signatures stay changeable together with their callers.
 - **Extract a seam only when:** the SRP smell or a contract mismatch fires
   (Hard Stop 2–3), a third copy of the same code appears, or a component gains
   a second reason to change. A new seam is a new component on the map, in its
-  own package.
+  own package — proposed in a Seam Escalation and applied by the human; the
+  agent never edits the map.
 
 ### Run Budgets
 - **Red cap:** a run adds no more new red cases than it turns green, and at
@@ -191,8 +208,8 @@ occur during Phase 2:
 1. **Third failed fix:** stop after the third consecutive failed attempt to
    pass the Scale 2 tests or the structural gate. Do not attempt a fourth.
 2. **Contract mismatch:** Passing requires changing a witnessed lock (a locked
-   test, a frozen glob), widening visibility, or importing a sibling component
-   directly.
+   test, a frozen glob), widening visibility, importing a sibling component
+   directly, or any change to the map or to a Port/interface.
 3. **SRP smell:** A single component integration test requires **more than 3
    faked Ports** (in Go the map fails first) or takes **longer than 100ms**
    (signals the component must be split before continuing). Adapters that own
@@ -225,3 +242,5 @@ Emit this exact report and wait for human approval:
   without explicit human sign-off.
 - Never pass the gate by relabelling a package or widening the map: a feature
   that is one package is not one `adapter`. Add a component instead.
+- Never edit the map or change a Port/interface yourself: structure is the
+  human’s call — propose it in a Seam Escalation.

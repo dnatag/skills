@@ -300,8 +300,9 @@ def main() -> int:
         print("[seamloop] MAP VIOLATION (feature structure or import edges):")
         for e in errors:
             print(f"  - {e}")
-        print("\nFix the structure or the map, not the gate. If a witnessed lock must change, "
-              "STOP and emit a Seam Escalation (contract mismatch).")
+        print("\nFix the code, not the gate. A map or Port/interface change is a human "
+              "decision: STOP and emit a Seam Escalation (contract mismatch) with the "
+              "proposed diff.")
         return 1
     print(f"[seamloop] Feature structure and dependency edges OK ({args.map}).")
     return 0

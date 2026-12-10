@@ -1,6 +1,6 @@
 # seamloop
 
-Multi-scale verification, closed-loop feedback, and mechanical architectural guardrails for AI-assisted **Rust** and **Go** development. A new feature is mapped into components first, one package each; the map is enforced in Go.
+Multi-scale verification, closed-loop feedback, and mechanical architectural guardrails for AI-assisted **Rust** and **Go** development. A new feature is mapped into components first, one package each; the map is enforced in Go and Kotlin.
 
 `seamloop` pairs cleanly with [`mattpocock/skills`](https://github.com/mattpocock/skills) (`codebase-design` and `improve-codebase-architecture`)—using deep-module seam design as the vocabulary while enforcing a 4-scale verification pyramid, one vertical slice per run, witnessed locks with a test ratchet, Seam Escalations, and cassette refreshes.
 
@@ -22,9 +22,9 @@ npx skills update seamloop
 
 > `npx skills add dnatag/seamloop` fails with an authentication error: that repo does not exist.
 
-`npx skills` installs from `main`. Earlier versions are kept as tags (`seamloop-v1.1.0`); to pin one, check out the tag and copy `skills/seamloop/` into your agent's skills folder.
+`npx skills` installs from `main`; to pin an older version, check out its commit and copy `skills/seamloop/` into your agent's skills folder.
 
-**Requirements:** `git`, `python3` (3.10+), and `go` or `cargo`. Optional: `golangci-lint` for Go.
+**Requirements:** `git`, `python3` (3.10+), and `go` or `cargo`. Optional: `golangci-lint` for Go. The Kotlin map gate needs no toolchain.
 
 ## The 4 Verification Scales
 
@@ -37,8 +37,8 @@ npx skills update seamloop
 
 ## How a Run Works
 
-1. **Phase 0 — Feature map.** A feature is a cluster of components; a flat list of files in one package is not structure. Split it into `core`, `adapter`, `facade` (and a `wire` composition root), one package each under one root, and write the map. Order: cores, adapters, facade, wiring. The map is not a lock: nothing is frozen and no test is written up front.
-2. **Phase 1 — Slice contract.** Pick the next component as one vertical slice. Before code, fix only effect authority, the replay point, named security invariants and at most 3 skeleton cases (≤3 Ports, ~10 cases per gate). A human gate is needed only for external-consumer contracts, LLM Ports and lock changes. Commit; that SHA is the slice's `--base`.
+1. **Phase 0 — Feature map.** A feature is a cluster of components; a flat list of files in one package is not structure. Split it into `core`, `adapter`, `facade` (and a `wire` composition root), one package each under one root, and write the map. Order: cores, adapters, facade, wiring. The map is not a lock: nothing is frozen and no test is written up front. Map and interface changes are human decisions — the agent proposes them in a Seam Escalation.
+2. **Phase 1 — Slice contract.** Pick the next component as one vertical slice. Before code, fix only effect authority, the replay point, named security invariants and at most 3 skeleton cases (≤3 Ports, ~10 cases per gate). A human gate is needed only for external-consumer contracts, LLM Ports, lock changes, and any map or Port/interface change. Commit; that SHA is the slice's `--base`.
 3. **Phase 2 — Implement under the ratchet.** Run `verify_component.sh` on every iteration. Tests that passed at `--base` must keep existing, passing and keeping every line of their body; red tests and helpers stay free to change. A run may add no more new red tests than it turns green (max 5).
 4. **Phase 3 — Cassette refresh**, only when prompts, models or tool schemas change.
 5. **Hard stop** after the third failed fix, on a contract mismatch, or on an SRP smell: emit a Seam Escalation.
@@ -56,6 +56,9 @@ $SL/verify_component.sh go ./internal/checkout/order --base <slice-sha> --edges 
 # Rust: component (module) name
 $SL/verify_component.sh rust order --base <slice-sha>
 
+# Kotlin: package prefix (structure only — no Gradle gate yet)
+$SL/verify_component.sh kotlin com.acme.checkout --edges .seamloop-edges
+
 # Before merge: nothing red
 $SL/verify_component.sh go ./internal/checkout/order --base <slice-sha> --edges .seamloop-edges --strict
 ```
@@ -67,12 +70,12 @@ $SL/verify_component.sh go ./internal/checkout/order --base <slice-sha> --edges 
 | `--rename OLD=NEW` | An identifier renamed this run; applied to locked test bodies before comparing. |
 | `--max-new-red N` | Red budget cap (default 5). |
 | `--strict` | Pre-merge: zero red tests, and every declared component has code. |
-| `--edges FILE` | Go: the feature map (`feature`, `component` and `effect` lines) plus the allowed module-internal imports, one `<importer> <imported>` per line (`./` = module root, `/...` = subtree). Required on every run. |
+| `--edges FILE` | Go and Kotlin: the feature map (`feature`, `component` and `effect` lines) plus the allowed imports, one `<importer> <imported>` per line (Go: `./` = module root; Kotlin: package names; `/...` = subtree). Required on every run. |
 | `--no-lint` | Go: without `--edges`, skip the map; edges and structure not checked (printed). |
 
 ## Feature Map
 
-A new feature is a cluster of components, one package each. The map is the file passed as `--edges FILE`; the Go gate fails without it. Several features may share one root (a flat `internal/`); each declares its own components.
+A new feature is a cluster of components, one package each. The map is the file passed as `--edges FILE`; the gate fails without it. Several features may share one root (a flat `internal/`); each declares its own components. The map is human-owned: the agent drafts and proposes; only you edit it — same for Ports and interfaces.
 
 ```text
 feature checkout ./internal/checkout              # a feature and its root
@@ -85,6 +88,18 @@ effect github.com/openai/openai-go               # only adapters may import this
 ./internal/checkout/payments/... ./internal/checkout/order
 ```
 
+In Kotlin the same map uses package names; test source sets (`src/test`, `src/androidTest`, `*Test.kt`) are ignored:
+
+```text
+feature checkout com.acme.checkout
+component com.acme.checkout.cart     core
+component com.acme.checkout.payments adapter
+component com.acme.checkout.order    facade
+
+com.acme.checkout.order com.acme.checkout.cart
+com.acme.checkout.payments/... com.acme.checkout.order
+```
+
 | Kind | May import | Port interfaces |
 | :--- | :--- | :--- |
 | `core` | no effect, no adapter, no facade | at most 3 |
@@ -92,9 +107,9 @@ effect github.com/openai/openai-go               # only adapters may import this
 | `adapter` | anything on an allowed edge | |
 | `wire` | anything on an allowed edge | |
 
-`check_go_edges.py` fails when the target is under no feature; when a package with code under a feature root is not a declared component; when a feature has no `core` or `facade`; when a `core` or `facade` imports an effect (`os`, `net/http`, `database/sql`, an `effect` line), an `adapter` or a `wire`, or a `core` imports a `facade`; when a `core` or `facade` has more than 3 interfaces; or when an import is not an allowed edge.
+The gate (`check_go_edges.py` for Go, `check_kotlin_structure.py` for Kotlin) fails when the target is under no feature; when a package with code under a feature root is not a declared component; when a feature has no `core` or `facade`; when a `core` or `facade` imports an effect (`os`, `net/http`, `database/sql`, `java.io`, an `effect` line), an `adapter` or a `wire`, or a `core` imports a `facade`; when a `core` or `facade` has more than 3 interfaces; or when an import is not an allowed edge.
 
-One package per component applies in any language; only Go has the mechanical check.
+One package per component applies in any language; Go and Kotlin have the mechanical check.
 
 Optional: copy `templates/go/golangci.yml` to `.golangci.yml` at your repo root to add `golangci-lint` to the gate (stored without the dot so skill installers keep it).
 
@@ -111,6 +126,7 @@ skills/            # github.com/dnatag/skills
         │   └── cassette-refresh.md
         ├── scripts/
         │   ├── check_go_edges.py      # Go feature map: structure + import edges
+        │   ├── check_kotlin_structure.py  # Kotlin feature map: structure + import edges
         │   ├── check_phase2_lock.py   # frozen globs + test ratchet + red budget
         │   └── verify_component.sh    # Phase 2 entry point
         └── templates/
@@ -122,6 +138,7 @@ skills/            # github.com/dnatag/skills
 
 ## Changelog
 
+- **1.4.0** — The map gate also runs for Kotlin (`verify_component.sh kotlin com.acme.checkout --edges <map>`, `check_kotlin_structure.py`): same laws, package names in the map, test source sets ignored, no toolchain needed. It checks structure only; no Gradle test gate yet. Map and Port/interface changes require a human — the agent proposes them in a Seam Escalation. `seamloop-v1.1.0` tag dropped.
 - **1.3.0** — Phase 0 feature map: a new feature is a cluster of one-package components, written as a map the Go gate reads on every run (`feature`, `component` and `effect` lines). It fails on an unmapped target, an undeclared package, a feature without a core, an effect or adapter inside a core or facade, and more than 3 Ports. `--strict` also requires every declared component to exist. golangci is optional.
 - **1.2.0** — One vertical slice per run; witnessed locks and a decision rule; Phase 2 test ratchet replaces the file freeze; red budget, review bar, third-failure stop; Go edge check without golangci.
-- **1.1.0** — Lock check covers commits (`--base`) and untracked files; Go package paths; non-LLM Scale 3; injectable timeouts. Tag: `seamloop-v1.1.0`.
+- **1.1.0** — Lock check covers commits (`--base`) and untracked files; Go package paths; non-LLM Scale 3; injectable timeouts.
