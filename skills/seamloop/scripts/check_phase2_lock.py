@@ -14,7 +14,13 @@ added, except early exits or disabling wrappers (`return`, `if false`, block
 comments, `goto`), which are rejected as a heuristic guard.
 
 Red budget: a run may add no more new red tests than it turns green, and at
-most --max-new-red (default 5). --strict (before merge) requires zero red.
+most --max-new-red (default 5). --strict (before merge) requires zero red, and
+every test that was red at base must still exist and pass: those are the
+slice's skeleton cases. Their bodies may change, but a removed or changed line
+is printed for review.
+
+The base must compile and run all its tests; otherwise the ratchet would lock
+nothing, so the check fails.
 Without --base every test of the target must pass. A target with no tests
 fails.
 
@@ -44,7 +50,7 @@ FROZEN_PATTERNS = [
 ]
 
 # Bump when the snapshot format or test flags change, so old caches are ignored.
-SNAPSHOT_VERSION = "3"
+SNAPSHOT_VERSION = "4"
 
 # Inserted lines inside a locked body that can neutralize it while every
 # original line survives. Heuristic, not a proof.
@@ -172,7 +178,8 @@ def run_go(cwd: str, pkg: str) -> Run:
     for p in no_compile:
         # Package failed with no test events: it did not compile (or TestMain died).
         tail = "".join(build_out.get(p, []) + build_out.get(f"{p} [{p}.test]", []))
-        run.build_failed[p] = tail[-3000:] or proc.stderr[-3000:]
+        # Before Go 1.24 compiler errors are on stderr, not in the JSON stream.
+        run.build_failed[p] = (proc.stderr[-2500:] + tail)[-3000:]
     # An ordinary red test also fails its package; only an unexplained failure is a crash.
     red_pkgs = {k.split("::", 1)[0] for k, s in run.status.items() if s == "fail"}
     run.pkg_fail = (pkg_fail & seen_pkgs) - red_pkgs
@@ -267,6 +274,24 @@ def go_test_files(root: str, target: str) -> dict[str, list[str]]:
         imp, d, t, x = (line.split("\t") + ["", "", ""])[:4]
         files[imp] = [os.path.join(d, f) for f in (t.split(",") + x.split(",")) if f]
     return files
+
+
+GO_TEST_FUNC = re.compile(r"^func ((?:Test|Fuzz)(?![a-z])\w*)\(\w+ \*testing\.[TF]\)", re.M)
+
+
+def go_not_run(root: str, target: str, run: Run) -> list[str]:
+    """Tests a failed package declares but never reported: a panic or os.Exit in
+    one Go test stops every test after it."""
+    failed = {k.split("::", 1)[0] for k, s in run.status.items() if s == "fail"} | run.pkg_fail
+    missing = []
+    for pkg, files in go_test_files(root, target).items():
+        if pkg not in failed:
+            continue
+        for path in files:
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                names = GO_TEST_FUNC.findall(fh.read())
+            missing += [f"{pkg}::{n}" for n in names if f"{pkg}::{n}" not in run.status]
+    return sorted(missing)
 
 
 def go_body(files: list[str], test: str) -> list[str] | None:
@@ -415,13 +440,17 @@ def base_snapshot(root: str, prefix: str, base: str, lang: str, target: str) -> 
                 f"cache an empty ratchet. Fix the environment and retry:\n{run.env_error}"
             )
         passed = [t for t, s in run.status.items() if s == "pass"]
+        red = [t for t, s in run.status.items() if s == "fail"]
         bodies, unresolved = bodies_for(cwd, lang, target, passed)
+        red_bodies, _ = bodies_for(cwd, lang, target, red)
         snap = {
             "sha": sha,
             "status": run.status,
             "bodies": bodies,
+            "red_bodies": red_bodies,
             "unresolved": unresolved,
-            "build_failed": sorted(run.build_failed),
+            "build_failed": run.build_failed,
+            "not_run": go_not_run(cwd, target, run) if lang == "go" else [],
         }
     finally:
         subprocess.run(
@@ -429,7 +458,7 @@ def base_snapshot(root: str, prefix: str, base: str, lang: str, target: str) -> 
             capture_output=True, check=False, cwd=root,
         )
         shutil.rmtree(tmp, ignore_errors=True)
-    if not snap["build_failed"]:  # a failure may be environmental: rerun next time
+    if not snap["build_failed"] and not snap["not_run"]:  # a failure may be environmental: rerun next time
         with open(cache, "w", encoding="utf-8") as fh:
             json.dump(snap, fh)
     return snap
@@ -481,8 +510,20 @@ def ratchet(args, root: str, prefix: str) -> list[str]:
     else:
         snap = base_snapshot(root, prefix, args.base, args.lang, args.target)
         base = snap["status"]
-        if snap.get("build_failed"):
-            warn(f"at base these did not compile, so none of their tests are locked: {', '.join(snap['build_failed'])}")
+        for name, tail in snap["build_failed"].items():
+            errors.append(
+                f"the base does not compile, so its tests cannot be ratcheted: {name}\n"
+                "      Commit stubs so the skeleton tests compile and fail, then run\n"
+                "      `verify_component.sh start`. If it needs generated or ignored files, make them part of the commit.\n      "
+                + tail.strip().replace("\n", "\n      ")[-1500:]
+            )
+        if snap["not_run"]:
+            errors.append(
+                "a panic or exit at the base stopped these tests from running, so they cannot be "
+                f"ratcheted: {', '.join(snap['not_run'])}\n"
+                "      Make the stubs return zero values instead of panicking, commit, and run `verify_component.sh start`."
+            )
+        base_ok = not snap["build_failed"] and not snap["not_run"]
         if snap.get("unresolved"):
             warn(
                 "locked by ID only; body not resolved (duplicate or unusual signature): "
@@ -512,13 +553,32 @@ def ratchet(args, root: str, prefix: str) -> list[str]:
                 errors.append(f"locked test body changed: {tid}\n      {problem}")
 
         base_red = {t for t, s in base.items() if s == "fail"}
+        unmet = sorted(
+            t for t in base_red if cur.get(t) != "pass" and owner(t, args.lang) not in broken
+        )
+        if args.strict:
+            errors += [
+                f"--strict: test red at base must exist and pass ({cur.get(t, 'missing')}): {t}"
+                for t in unmet
+            ]
+        else:
+            gone = [t for t in unmet if t not in cur]
+            if gone:
+                warn(f"red at base and now missing; --strict will fail: {', '.join(gone)}")
+        now_red_bodies, _ = bodies_for(cwd, args.lang, args.target, list(snap["red_bodies"]))
+        for tid, body in snap["red_bodies"].items():
+            now = now_red_bodies.get(tid)
+            problem = body_violation(apply_renames(body, renames), now) if now else None
+            if problem:
+                warn(f"red-at-base test was rewritten, review it: {tid}\n      {problem}")
         new_red = red_now - base_red
         turned_green = leaves(t for t in base_red if cur.get(t) == "pass")
         print(
             f"[seamloop]   locked={len(locked)} red_now={len(red_now)} "
             f"new_red={len(new_red)} turned_green={len(turned_green)}"
         )
-        if new_red and (len(new_red) > len(turned_green) or len(new_red) > args.max_new_red):
+        # Without a usable base every red looks new; that error is already reported.
+        if base_ok and new_red and (len(new_red) > len(turned_green) or len(new_red) > args.max_new_red):
             errors.append(
                 f"red budget exceeded: {len(new_red)} new red vs {len(turned_green)} "
                 f"turned green (cap {args.max_new_red}): {', '.join(sorted(new_red))}"
@@ -568,7 +628,7 @@ def main() -> int:
     if maps & set(changed):
         errors.append(
             f"the map changed ({args.edges}): only a human edits the map — commit the "
-            "approved map, then set a fresh --base for the next slice"
+            "approved map, then run `verify_component.sh start` for the next slice"
         )
     for p in sorted(maps - set(changed)):
         if not is_tracked(root, p):

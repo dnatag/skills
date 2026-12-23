@@ -28,7 +28,7 @@ What fails:
     `effect` line, or one used inline), an adapter or a wire; a core imports a
     facade
   - a core or facade declares more than 3 interfaces
-  - with --strict, a declared component has no code yet
+  - with --strict, a declared component under the target has no code yet
   - a package under the target imports a package under a feature root that is
     not an allowed edge
 
@@ -274,12 +274,13 @@ def structure_errors(pkgs: dict, m: Map, target: str, strict: bool) -> list[str]
                 "in an effect-free component"
             )
         pending = sorted(imp for imp in f.components if imp not in built)
-        if pending:
-            names = ", ".join(pending)
-            if strict:
-                errors.append(f"feature '{f.name}': declared but not built: {names}")
-            else:
-                print(f"[seamloop]   feature '{f.name}', not built yet: {names}")
+        # --strict covers the target: one slice, or the whole feature at its root.
+        due = [imp for imp in pending if strict and (under(imp, target))]
+        if due:
+            errors.append(f"feature '{f.name}': declared but not built: {', '.join(imp for imp in due)}")
+        later = [imp for imp in pending if imp not in due]
+        if later:
+            print(f"[seamloop]   feature '{f.name}', not built yet: {', '.join(imp for imp in later)}")
         for imp, kind in sorted(f.components.items()):
             p = under_root.get(imp)
             if kind not in EFFECT_FREE or p is None or not p.code:
@@ -313,7 +314,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Kotlin feature structure and import edges.")
     ap.add_argument("pkg", help="package prefix, e.g. com.acme.checkout")
     ap.add_argument("map", help="the seamloop map")
-    ap.add_argument("--strict", action="store_true", help="every declared component must have code")
+    ap.add_argument("--strict", action="store_true", help="every declared component under the target must have code")
     args = ap.parse_args()
     if args.pkg.startswith(("./", "/")):
         die("the target is a package prefix such as com.acme.checkout, not a directory")
@@ -328,7 +329,7 @@ def main() -> int:
         print("[seamloop] MAP VIOLATION (feature structure or import edges):")
         for e in errors:
             print(f"  - {e}")
-        print("\nFix the code, not the gate. A map or Port/interface change is a human "
+        print("\nFix the code, not the gate. Changing the map or a committed Port is a human "
               "decision: STOP and emit a Seam Escalation (contract mismatch) with the "
               "proposed diff.")
         return 1

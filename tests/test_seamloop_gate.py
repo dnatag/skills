@@ -31,7 +31,14 @@ ENV.update(
 )
 
 
+def needs(tool: str):
+    """Skip without the toolchain, except in CI, where a skip would hide a break."""
+    missing = not shutil.which(tool) and not os.environ.get("SEAMLOOP_REQUIRE_TOOLS")
+    return unittest.skipIf(missing, f"{tool} not installed")
+
+
 class GateCase(unittest.TestCase):
+    repo_name = "repo"
     lang = ""
     target = ""
     files: dict[str, str] = {}
@@ -39,7 +46,7 @@ class GateCase(unittest.TestCase):
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory(prefix="seamloop-test-")
         self.addCleanup(tmp.cleanup)
-        self.repo = Path(tmp.name).resolve() / "repo"
+        self.repo = Path(tmp.name).resolve() / self.repo_name
         self.repo.mkdir()
         self.git("init", "-q")
         for path, text in self.files.items():
@@ -104,7 +111,7 @@ def go_test(name: str, want: int) -> str:
     )
 
 
-@unittest.skipUnless(shutil.which("go"), "go not installed")
+@needs("go")
 class GoGate(GateCase):
     lang = "go"
     target = "./internal/co"
@@ -150,6 +157,94 @@ class GoGate(GateCase):
                    'package cart\n\nimport (\n\t"os"\n\t"testing"\n)\n\n'
                    "func TestMain(m *testing.M) {\n\tm.Run()\n\tos.Exit(3)\n}\n")
         self.assertFails("package failed without a failing test", "--edges", "map")
+
+    # Short commands -----------------------------------------------------
+
+    def run_sl(self, *args: str) -> tuple[int, str]:
+        proc = subprocess.run([str(SCRIPTS / "verify_component.sh"), *args], cwd=self.repo,
+                              env=ENV, capture_output=True, text=True, check=False)
+        return proc.returncode, proc.stdout + proc.stderr
+
+    def test_start_and_default_map_replace_the_flags(self):
+        self.git("mv", "map", ".seamloop-edges")
+        self.commit()
+        code, out = self.run_sl("go", self.target)
+        self.assertEqual(code, 0, out)
+        self.assertIn("no slice base", out)
+        self.assertEqual(self.run_sl("start")[0], 0)
+        code, out = self.run_sl("go", self.target, "--strict")
+        self.assertEqual(code, 0, out)
+        self.assertIn("locked=1", out)
+        self.replace(".seamloop-edges", "feature", "# touched\nfeature")
+        code, out = self.run_sl("go", self.target)
+        self.assertEqual(code, 1, out)
+        self.assertIn("the map changed", out)
+
+    def test_recorded_base_from_another_branch_is_refused(self):
+        self.git("checkout", "-q", "-b", "other")
+        self.write("x", "x")
+        self.commit()
+        self.run_sl("start")
+        self.git("checkout", "-q", "-")
+        code, out = self.run_sl("go", self.target, "--edges", "map")
+        self.assertEqual(code, 2, out)
+        self.assertIn("not in this branch's history", out)
+
+    def test_strict_needs_only_the_target_built(self):
+        self.write("map", self.files["map"] + "component ./internal/co/pay adapter\n")
+        self.base = self.commit()
+        self.assertFails("declared but not built: ./internal/co/pay", "--edges", "map", "--strict")
+        self.target = "./internal/co/cart"
+        self.assertIn("not built yet: ./internal/co/pay", self.assertPasses("--edges", "map", "--strict"))
+
+    # The slice's spec ---------------------------------------------------
+
+    def test_base_that_does_not_compile_fails(self):
+        self.write("internal/co/cart/red_test.go", go_test("TestRed", 2).replace("Add(", "NotYet("))
+        self.base = self.commit()
+        self.write("internal/co/cart/red_test.go", go_test("TestTrivial", 2))
+        for opts in ((), ("--strict",)):
+            with self.subTest(opts):
+                out = self.assertFails("the base does not compile", "--edges", "map", *opts)
+                self.assertIn("undefined: NotYet", out)
+
+    def test_base_cut_short_by_a_panic_fails(self):
+        self.write("internal/co/cart/a_test.go",
+                   'package cart\n\nimport "testing"\n\nfunc TestStub(t *testing.T) {\n\tpanic("todo")\n}\n')
+        self.base = self.commit()
+        out = self.assertFails("stopped these tests from running", "--edges", "map")
+        self.assertIn("cart::TestAdd", out)
+
+    def test_panicking_last_test_is_a_usable_base(self):
+        self.write("internal/co/cart/z_test.go",
+                   'package cart\n\nimport "testing"\n\nfunc TestStub(t *testing.T) {\n\tpanic("todo")\n}\n')
+        self.base = self.commit()
+        self.assertPasses("--edges", "map")
+
+    def test_deleted_skeleton_warns_then_fails_strict(self):
+        self.write("internal/co/cart/red_test.go", go_test("TestRed", 9))
+        self.base = self.commit()
+        (self.repo / "internal/co/cart/red_test.go").unlink()
+        self.assertIn("--strict will fail", self.assertPasses("--edges", "map"))
+        self.assertFails("must exist and pass (missing)", "--edges", "map", "--strict")
+
+    def test_skipped_skeleton_fails_strict(self):
+        self.write("internal/co/cart/red_test.go", go_test("TestRed", 9))
+        self.base = self.commit()
+        self.replace("internal/co/cart/red_test.go", "\tif", '\tt.Skip("later")\n\tif')
+        self.assertFails("must exist and pass (skip)", "--edges", "map", "--strict")
+
+    def test_rewritten_skeleton_is_printed(self):
+        self.write("internal/co/cart/red_test.go", go_test("TestRed", 9))
+        self.base = self.commit()
+        self.write("internal/co/cart/red_test.go", go_test("TestRed", 2))
+        self.assertIn("rewritten, review it", self.assertPasses("--edges", "map", "--strict"))
+
+    def test_skeleton_turned_green_passes_strict(self):
+        self.write("internal/co/cart/red_test.go", go_test("TestRed", 3))
+        self.base = self.commit()
+        self.replace("internal/co/cart/cart.go", "return a + b", "if a == 1 && b == 1 { return 3 }; return a + b")
+        self.assertNotIn("WARNING", self.assertPasses("--edges", "map", "--strict"))
 
     # Frozen files -------------------------------------------------------
 
@@ -205,7 +300,7 @@ PANIC_TEST = """
 """
 
 
-@unittest.skipUnless(shutil.which("cargo"), "cargo not installed")
+@needs("cargo")
 class RustGate(GateCase):
     lang = "rust"
     target = "cart"
@@ -247,6 +342,19 @@ class RustGate(GateCase):
         out = self.assertFails("locked test missing")
         self.assertTrue(re.search(r"missing.*cart::tests::panics", out), out)
 
+    def test_base_that_does_not_compile_fails(self):
+        self.replace("src/cart.rs", "assert_eq!(add(1, 2), 3)", "assert_eq!(not_yet(1, 2), 3)")
+        self.base = self.commit()
+        self.replace("src/cart.rs", "assert_eq!(not_yet(1, 2), 3)", "assert!(true)")
+        self.assertFails("the base does not compile")
+
+    def test_deleted_skeleton_fails_strict(self):
+        red = "    #[test]\n    fn red() {\n        assert_eq!(add(1, 2), 4);\n    }\n"
+        self.replace("src/cart.rs", PANIC_TEST, PANIC_TEST + red)
+        self.base = self.commit()
+        self.replace("src/cart.rs", red, "")
+        self.assertFails("must exist and pass (missing)", "--strict")
+
 
 class KotlinGate(GateCase):
     lang = "kotlin"
@@ -258,6 +366,12 @@ class KotlinGate(GateCase):
 
     def test_clean_tree_passes(self):
         self.assertPasses("--edges", "map")
+
+    def test_strict_needs_only_the_target_built(self):
+        self.write("map", self.files["map"] + "component com.acme.co.pay adapter\n")
+        self.assertFails("declared but not built: com.acme.co.pay", "--edges", "map", "--strict")
+        self.target = "com.acme.co.cart"
+        self.assertPasses("--edges", "map", "--strict")
 
     def test_effect_in_core_fails(self):
         self.write("src/main/kotlin/com/acme/co/cart/Cart.kt",

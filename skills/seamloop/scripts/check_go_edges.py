@@ -27,7 +27,7 @@ What fails:
     network and storage packages, or an `effect` line), an adapter or a wire;
     a core imports a facade
   - a core or facade declares more than 3 interfaces
-  - with --strict, a declared component has no code yet
+  - with --strict, a declared component under the target has no code yet
   - a package under the target imports a module-internal package that is not
     an allowed edge
 
@@ -244,12 +244,13 @@ def structure_errors(m: Map, module: str, target: str, strict: bool) -> list[str
                 "in an effect-free component"
             )
         pending = sorted(imp for imp in f.components if imp not in built)
-        if pending:
-            names = ", ".join(short(imp, module) for imp in pending)
-            if strict:
-                errors.append(f"feature '{f.name}': declared but not built: {names}")
-            else:
-                print(f"[seamloop]   feature '{f.name}', not built yet: {names}")
+        # --strict covers the target: one slice, or the whole feature at its root.
+        due = [imp for imp in pending if strict and (imp == target or imp.startswith(target + "/"))]
+        if due:
+            errors.append(f"feature '{f.name}': declared but not built: {', '.join(short(imp, module) for imp in due)}")
+        later = [imp for imp in pending if imp not in due]
+        if later:
+            print(f"[seamloop]   feature '{f.name}', not built yet: {', '.join(short(imp, module) for imp in later)}")
         for imp, kind in sorted(f.components.items()):
             p = under.get(imp)
             if kind not in EFFECT_FREE or p is None or not p.code:
@@ -283,7 +284,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Go feature structure and import edges.")
     ap.add_argument("pkg", help="package path, e.g. ./internal/checkout/order")
     ap.add_argument("map", help="the seamloop map")
-    ap.add_argument("--strict", action="store_true", help="every declared component must have code")
+    ap.add_argument("--strict", action="store_true", help="every declared component under the target must have code")
     args = ap.parse_args()
     pkg = args.pkg.rstrip("/")
     if pkg.endswith("/..."):
@@ -312,7 +313,7 @@ def main() -> int:
         print("[seamloop] MAP VIOLATION (feature structure or import edges):")
         for e in errors:
             print(f"  - {e}")
-        print("\nFix the code, not the gate. A map or Port/interface change is a human "
+        print("\nFix the code, not the gate. Changing the map or a committed Port is a human "
               "decision: STOP and emit a Seam Escalation (contract mismatch) with the "
               "proposed diff.")
         return 1

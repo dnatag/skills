@@ -1,6 +1,6 @@
 ---
 name: seamloop
-version: 1.4.2
+version: 1.5.0
 description: >
   Map a new feature into components with seams, one package per component,
   then enforce component-level SRP with deterministic integration testing,
@@ -19,6 +19,25 @@ description: >
 Operate inside a **4-scale verification pyramid** with closed feedback loops.
 Treat `codebase-design` (deep modules, narrow seams, deletion test) as the
 design baseline, and enforce execution mechanically through the phases below.
+
+## The Loop
+
+`SL` is `scripts/verify_component.sh` in this skill's own directory. Run it from
+the Go module root, Cargo workspace root, or Kotlin project root.
+
+1. **Map** — draft `.seamloop-edges`; the human edits and commits it (Phase 0).
+2. **Contract** — next component: Ports, stubs, at most 3 red cases. Commit,
+   then `$SL start` (Phase 1).
+3. **Build** — run `$SL go ./internal/checkout/cart` after each change until
+   green (Phase 2). `rust cart` and `kotlin com.acme.checkout.cart` work alike.
+4. **Finish** — the same command with `--strict`, commit, back to step 2. When
+   every component is built, run `--strict` once on the feature root.
+
+The human is needed for three things only: the map, a Seam Escalation, and the
+gates in Phase 1 step 5. Otherwise keep going, and report in one or two lines
+per slice: component, tests green, anything the gate printed as a warning.
+
+---
 
 ## The 4 Verification Scales
 
@@ -74,7 +93,7 @@ is still one component holding every responsibility.
    `src/main/kotlin/com/acme/<feature>/{...}`. In
    Rust, one module per component (`src/<component>/`).
 3. **Draft the map**: the agent proposes it; the human edits and commits it
-   (the gate reads it as `--edges FILE`).
+   as `.seamloop-edges` (or any file passed as `--edges FILE`).
    ```text
    feature checkout ./internal/checkout
    component ./internal/checkout/cart     core
@@ -93,34 +112,21 @@ is still one component holding every responsibility.
    component com.acme.checkout.payments adapter
    component com.acme.checkout.order    facade
    ```
-4. **Order the slices**: cores, then adapters, then the facade, then wiring.
-   Each is its own Phase 1–2 run with its own `--base`. The human reviews and
-   commits the map — it is the feature’s structure decision, and only a human
-   edits it afterwards.
+4. **Order the slices**: cores, then the facade (tested on faked Ports), then
+   the adapters that implement those Ports, then wiring. Each is its own
+   Phase 1–2 run with its own base.
 
-**The gate reads the map.** `verify_component.sh` needs `--edges FILE` on
-every run and fails on:
-- a target under no feature in the map;
-- a package with code under a feature root that is not a declared component;
+**The gate reads the map** on every Go and Kotlin run, and fails on:
+- a target or a package with code that the map does not declare;
 - a feature with no `core` or `facade`;
-- a `core` or `facade` that imports an effect (`os`, `net/http`,
-  `database/sql`, `java.io`, an `effect` line), an `adapter` or a `wire`, or
-  a `core` that imports a `facade`;
-- a `core` or `facade` with more than 3 Port interfaces;
+- a `core` or `facade` that imports an effect, an `adapter` or a `wire`, or has
+  more than 3 Port interfaces; a `core` that imports a `facade`;
 - an import edge the map does not allow.
 
-Go and Kotlin run the same laws: Go through `check_go_edges.py` with package
-paths (`verify_component.sh go <pkg-path> --edges <map>`), Kotlin through
-`check_kotlin_structure.py` with package prefixes
-(`verify_component.sh kotlin com.acme.checkout --edges <map>`) — Kotlin
-checks structure only and says that no Gradle gate runs. Rust has no map
-check yet: read the map against the tree before each commit, and say that
-the gate did not run. The scanners are heuristics, and the gate is a floor,
-not taste: a huge facade with 3 Ports still passes — judge the split on the
-map diff. Kotlin's scan resolves no symbols or Gradle module boundaries:
-treat a pass as a strong signal, not proof. With `--strict` every declared
-component must also have code; `--strict` requires `--base`, at least one
-executed passing test, and refuses `--no-lint`.
+Limits to state when they apply: Kotlin gets this structure check only (no
+tests, no map freeze), and Rust gets no map check, so read the map against the
+tree yourself. The scanners are heuristics and the gate is a floor, not taste: a
+huge facade with 3 Ports still passes. Judge the split on the map diff.
 
 ### Phase 1 — Slice Contract
 1. Pick the next component from the feature map and name its single SRP
@@ -136,12 +142,16 @@ executed passing test, and refuses `--no-lint`.
      and cancellation.
    - **The replay point:** where recorded output (cassettes) enters.
    - **Named security invariants** this slice touches.
-   - **At most 3 skeleton Scale 2 cases**, red for the right reason.
+   - **At most 3 skeleton Scale 2 cases**, red for the right reason: they
+     compile against stubs and fail on an assertion. Go stubs return zero
+     values — a panic stops the package's other tests. The gate rejects a
+     `--base` that does not compile or whose tests did not all run.
 4. **Gate size cap:** at most 3 Ports and about 10 cases per gate.
 5. **Human gate (STOP) only for** external-consumer contracts, LLM Ports, lock
-   changes, and any map or Port/interface change. Otherwise commit and
-   continue. Record the commit SHA: it is `--base` for every Phase 2 run of
-   this slice.
+   changes, map changes, and changes to a Port an earlier slice committed. New
+   Ports for this slice need no approval. Otherwise commit and
+   continue. Run `$SL start` on that commit: it is the base (`--base`) for
+   every Phase 2 run of this slice.
 
 ### Locks and Witnesses
 Every lock names its **witness**: a consumer outside this commit, an effect,
@@ -163,7 +173,9 @@ and private signatures stay changeable together with their callers.
 - **Ratchet, not file freeze:** every test that passed at `--base` must still
   exist and pass, and no line inside a locked test body may be removed or
   changed (adding lines is fine). Red tests and helpers stay free to change as
-  long as locked tests still pass. Renaming an internal identifier a locked
+  long as locked tests still pass, but a test red at `--base` must exist under
+  the same name and pass by `--strict`; the gate prints any whose body was
+  rewritten, and the agent reports those to the human. Renaming an internal identifier a locked
   test uses: pass `--rename OLD=NEW` (identifiers only, printed in the run
   log). The body check is a line-based heuristic: keep locked tests in normal
   multi-line form — one-line bodies, generated tests and helper refactors
@@ -172,19 +184,12 @@ and private signatures stay changeable together with their callers.
   edits it, between slices), linter configs, cassettes, and each `--lock
   GLOB`. `ports.go` / `ports.rs` are frozen only when passed with `--lock`,
   and only with a witness.
-- **Verification command (run on every iteration):**
-  ```bash
-  ./skills/seamloop/scripts/verify_component.sh rust <component> --base <slice-sha>
-  ./skills/seamloop/scripts/verify_component.sh go <pkg-path> --base <slice-sha> --edges <map>
-  ```
-  This runs the target's tests at `<slice-sha>` in a temporary worktree
-  (cached), runs them again in the working tree, enforces the ratchet, the
-  frozen globs and the red budget, then the structural gate. For Go, pass a
-  package path (e.g. `./lib/checkout/order`) when the component is not under
-  `./internal/`, and `--edges FILE` (the map) on every run: without it the
-  gate fails, unless `--no-lint` skips the map and says so. `golangci-lint`
-  runs too when the repo has a config, else `go vet`. Before merge add
-  `--strict`: nothing merged is red and every declared component has code.
+- **Every iteration:** `$SL <go|rust|kotlin> <target>`. It checks the frozen
+  globs, the ratchet and the red budget against the slice base, then runs the
+  linter and the map. A failure prints what to do next; follow it.
+- **Before merge:** add `--strict`. Nothing is red, no skeleton case was
+  dropped, and every component under the target has code. `--no-lint` skips the
+  map and is refused here.
 - **Extract a seam only when:** the SRP smell or a contract mismatch fires
   (Hard Stop 2–3), a third copy of the same code appears, or a component gains
   a second reason to change. A new seam is a new component on the map, in its
@@ -226,7 +231,7 @@ occur during Phase 2:
    pass the Scale 2 tests or the structural gate. Do not attempt a fourth.
 2. **Contract mismatch:** Passing requires changing a witnessed lock (a locked
    test, a frozen glob), widening visibility, introducing an import edge the
-   map does not declare, or any change to the map or to a Port/interface.
+   map does not declare, or any change to the map or to a committed Port.
 3. **SRP smell:** A single component integration test requires **more than 3
    faked Ports** (in Go the map fails first) or takes **longer than 100ms**
    (signals the component must be split before continuing). Adapters that own
@@ -259,5 +264,5 @@ Emit this exact report and wait for human approval:
   without explicit human sign-off.
 - Never pass the gate by relabelling a package or widening the map: a feature
   that is one package is not one `adapter`. Add a component instead.
-- Never edit the map or change a Port/interface yourself: structure is the
+- Never edit the map or change a committed Port yourself: structure is the
   human’s call — propose it in a Seam Escalation.

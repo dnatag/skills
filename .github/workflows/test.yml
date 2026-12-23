@@ -1,0 +1,31 @@
+name: test
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  seamloop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, go: "1.23" } # before 1.24 build errors are not in go test -json
+          - { os: macos-latest, go: stable }
+    runs-on: ${{ matrix.os }}
+    env:
+      SEAMLOOP_REQUIRE_TOOLS: "1" # a missing toolchain fails instead of skipping
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10" # the oldest version the README supports
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ matrix.go }}
+          cache: false
+      - run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
+      - run: python -m unittest discover -s tests -v

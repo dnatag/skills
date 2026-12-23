@@ -37,8 +37,8 @@ npx skills update seamloop
 
 ## How a Run Works
 
-1. **Phase 0 — Feature map.** A feature is a cluster of components; a flat list of files in one package is not structure. Split it into `core`, `adapter`, `facade` (and a `wire` composition root), one package each under one root, and write the map. Order: cores, adapters, facade, wiring. No test is written up front. The map is human-owned and frozen: the agent proposes; you edit it between slices, never under a running slice. Interface changes are likewise human decisions, proposed in a Seam Escalation.
-2. **Phase 1 — Slice contract.** Pick the next component as one vertical slice. Before code, fix only effect authority, the replay point, named security invariants and at most 3 skeleton cases (≤3 Ports, ~10 cases per gate). A human gate is needed only for external-consumer contracts, LLM Ports, lock changes, and any map or Port/interface change. Commit; that SHA is the slice's `--base`.
+1. **Phase 0 — Feature map.** A feature is a cluster of components; a flat list of files in one package is not structure. Split it into `core`, `adapter`, `facade` (and a `wire` composition root), one package each under one root, and write the map. Order: cores, facade, adapters, wiring. No test is written up front. The map is human-owned and frozen: the agent proposes; you edit it between slices, never under a running slice. Changing a Port that is already committed is likewise a human decision, proposed in a Seam Escalation.
+2. **Phase 1 — Slice contract.** Pick the next component as one vertical slice. Before code, fix only effect authority, the replay point, named security invariants and at most 3 skeleton cases (≤3 Ports, ~10 cases per gate). A human gate is needed only for external-consumer contracts, LLM Ports, lock changes, map changes, and changes to an already committed Port; new Ports for the slice need none. Commit, then run `verify_component.sh start` to record the slice's base.
 3. **Phase 2 — Implement under the ratchet.** Run `verify_component.sh` on every iteration. Tests that passed at `--base` must keep existing, passing and keeping every line of their body; red tests and helpers stay free to change. A run may add no more new red tests than it turns green (max 5, measured against the slice baseline; a skipped test that starts failing counts as new red).
 4. **Phase 3 — Cassette refresh**, only when prompts, models or tool schemas change.
 5. **Hard stop** after the third failed fix, on a contract mismatch, or on an SRP smell: emit a Seam Escalation.
@@ -48,34 +48,32 @@ Every lock names its witness (an outside consumer, an effect, or a security inva
 ## Verification
 
 ```bash
-SL=path/to/skills/seamloop/scripts
+SL=path/to/skills/seamloop/scripts/verify_component.sh
 
-# Go: the feature root or one component's package path (a bare name means ./internal/<name>)
-$SL/verify_component.sh go ./internal/checkout/order --base <slice-sha> --edges .seamloop-edges
+$SL start                                  # once per slice, after committing its contract
+$SL go ./internal/checkout/order           # every iteration (a bare name means ./internal/<name>)
+$SL go ./internal/checkout/order --strict  # before merging the slice
+$SL go ./internal/checkout --strict        # when the whole feature is built
 
-# Rust: component (module) name
-$SL/verify_component.sh rust order --base <slice-sha>
-
-# Kotlin: package prefix (structure only — no Gradle gate yet)
-$SL/verify_component.sh kotlin com.acme.checkout --edges .seamloop-edges
-
-# Before merge: nothing red
-$SL/verify_component.sh go ./internal/checkout/order --base <slice-sha> --edges .seamloop-edges --strict
+$SL rust order                             # module name
+$SL kotlin com.acme.checkout               # package prefix; structure only, no Gradle gate yet
 ```
+
+Run it from the module root. The map is read from `./.seamloop-edges`.
 
 | Option | Meaning |
 | :--- | :--- |
-| `--base SHA` | Slice commit. Frozen files are checked from `SHA..HEAD`; tests that passed at `SHA` are ratcheted. Base results are cached in `.git/seamloop/`. |
+| `--base SHA` | Slice commit; defaults to the one `start` recorded for this worktree. Frozen files are checked from `SHA..HEAD`; tests that passed at `SHA` are ratcheted. `SHA` must compile. Base results are cached in `.git/seamloop/`. |
 | `--lock GLOB` | Extra frozen glob (e.g. a witnessed `ports.go`). Linter configs and cassettes are always frozen. |
 | `--rename OLD=NEW` | An identifier renamed this run; applied to locked test bodies before comparing. |
 | `--max-new-red N` | Red budget cap (default 5). |
-| `--strict` | Pre-merge: zero red tests, at least one executed passing test, and every declared component has code. Requires `--base` and the map; refuses `--no-lint`. |
-| `--edges FILE` | Go and Kotlin: the feature map (`feature`, `component` and `effect` lines) plus the allowed imports, one `<importer> <imported>` per line (Go: `./` = module root; Kotlin: package names; `/...` = subtree). Required on every run; frozen — only a human edits it. |
+| `--strict` | Pre-merge: zero red tests, every test red at `SHA` exists and passes, at least one executed passing test, and every declared component under the target has code. Requires a slice base and the map; refuses `--no-lint`. |
+| `--edges FILE` | Go and Kotlin: the feature map (`feature`, `component` and `effect` lines) plus the allowed imports, one `<importer> <imported>` per line (Go: `./` = module root; Kotlin: package names; `/...` = subtree). Defaults to `./.seamloop-edges`; frozen — only a human edits it. |
 | `--no-lint` | Go/Kotlin: without `--edges`, skip the map; edges and structure not checked (printed). Refused under `--strict`. |
 
 ## Feature Map
 
-A new feature is a cluster of components, one package each. The map is the file passed as `--edges FILE`; the gate fails without it. Several features may share one root (a flat `internal/`); each declares its own components. The map is human-owned: the agent drafts and proposes; only you edit it — same for Ports and interfaces.
+A new feature is a cluster of components, one package each. The map is `.seamloop-edges` (or `--edges FILE`); the gate fails without it. Several features may share one root (a flat `internal/`); each declares its own components. The map is human-owned: the agent drafts and proposes; only you edit it. The same goes for changing a committed Port.
 
 ```text
 feature checkout ./internal/checkout              # a feature and its root
@@ -119,8 +117,10 @@ Optional: copy `templates/go/golangci.yml` to `.golangci.yml` at your repo root 
 skills/            # github.com/dnatag/skills
 ├── LICENSE
 ├── README.md
+├── .github/workflows/test.yml
 ├── tests/
-│   └── test_seamloop_gate.py          # regression suite for the scripts
+│   ├── test_seamloop_e2e.py           # a whole feature, slice by slice
+│   └── test_seamloop_gate.py          # one rule per test
 └── skills/
     └── seamloop/
         ├── SKILL.md
@@ -144,10 +144,11 @@ skills/            # github.com/dnatag/skills
 python3 -m unittest discover -s tests -v    # needs git; Go and Rust cases skip without go / cargo
 ```
 
-The suite runs `verify_component.sh` against throwaway repos. Set `SEAMLOOP_SCRIPTS=<dir>` to run it against another copy of the scripts.
+Both files run `verify_component.sh` against throwaway repos. `test_seamloop_gate.py` checks one rule per test; `test_seamloop_e2e.py` builds a whole feature slice by slice from an installed copy of the skill, using the maps printed in the docs. CI runs both on Linux and macOS; run them before changing a script. Set `SEAMLOOP_SCRIPTS=<dir>` to run it against another copy of the scripts.
 
 ## Changelog
 
+- **1.5.0** — The slice's spec can no longer disappear. A `--base` that does not compile, or whose Go tests were cut short by a panic, now fails instead of locking nothing: commit stubs that compile. Under `--strict` every test that was red at `--base` must still exist and pass; a rewritten one is printed for review. Shorter commands: `start` records the slice base and `.seamloop-edges` is found by default, so an iteration is `verify_component.sh go <pkg>`. `--strict` on one component no longer needs the rest of the feature built. `SKILL.md` opens with the loop and builds the facade before its adapters. New Ports for a slice need no approval; changing a committed one still does. End-to-end tests and CI added; they found that compile errors were hidden on Go 1.23 and older, now fixed.
 - **1.4.2** — Gate fixes, with a regression suite. Rust: the base and the working tree no longer share a cargo target dir (broken code could pass by running the base's binaries), and `#[should_panic]` tests are ratcheted. Go: an ordinary red test is no longer reported as a crashed harness, so the red budget works again. The map is frozen however `--edges` spells its path, and an untracked map warns. Moving a frozen file away counts as a change. Base results are re-cached; an old `.git/seamloop/cargo-target` can be deleted.
 - **1.4.1** — Review hardening (from a codex audit): verification fails closed — a package that exits nonzero with passing tests (crashed `TestMain`), a cargo run with no reported failure, and skipped-only targets under `--strict` all fail now. `--strict` requires `--base`, refuses `--no-lint`, and needs at least one executed passing test. The map is frozen on every run: only a human edits it, between slices; a changed map fails with instructions. Skipped→failing tests now count against the red budget. `--rename` validates identifiers and is printed. go.work: the gate refuses a target spanning modules and surfaces `go list` load errors. Docs state the heuristic limits (line ratchet, effect deny-list, Port counting, Kotlin advisory scan) and fix the sibling-import and bootstrap contradictions.
 - **1.4.0** — The map gate also runs for Kotlin (`verify_component.sh kotlin com.acme.checkout --edges <map>`, `check_kotlin_structure.py`): same laws, package names in the map, test source sets ignored, no toolchain needed. It checks structure only; no Gradle test gate yet. Map and Port/interface changes require a human — the agent proposes them in a Seam Escalation. `seamloop-v1.1.0` tag dropped.
