@@ -1,6 +1,6 @@
 ---
 name: seamloop
-version: 1.4.1
+version: 1.4.2
 description: >
   Map a new feature into components with seams, one package per component,
   then enforce component-level SRP with deterministic integration testing,

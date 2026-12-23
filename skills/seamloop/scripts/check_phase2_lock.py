@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Phase 2 guard: frozen globs, plus a ratchet on tests that passed at --base.
 
-Frozen globs (any change since --base, or in the working tree, fails):
-linter configs, cassettes, and every --lock glob. Ports are frozen only when
+Frozen globs (any change since --base, or in the working tree, fails; a move
+counts as a change): linter configs, cassettes, the --edges map, and every
+--lock glob. Ports are frozen only when
 passed with --lock (give each lock a witness; see SKILL.md).
 
 Ratchet (uses --base): runs the target's tests at <base> in a temporary git
@@ -43,7 +44,7 @@ FROZEN_PATTERNS = [
 ]
 
 # Bump when the snapshot format or test flags change, so old caches are ignored.
-SNAPSHOT_VERSION = "2"
+SNAPSHOT_VERSION = "3"
 
 # Inserted lines inside a locked body that can neutralize it while every
 # original line survives. Heuristic, not a proof.
@@ -76,12 +77,13 @@ def git(*args: str, cwd: str | None = None) -> str:
 def changed_files(root: str, base: str | None) -> list[str]:
     """Committed (since base), staged, unstaged and untracked paths."""
     cmds = [
-        ["diff", "--name-only"],
-        ["diff", "--cached", "--name-only"],
+        # --no-renames: a frozen file moved away must show up under its old path.
+        ["diff", "--no-renames", "--name-only"],
+        ["diff", "--no-renames", "--cached", "--name-only"],
         ["ls-files", "--others", "--exclude-standard"],
     ]
     if base:
-        cmds.append(["diff", "--name-only", f"{base}..HEAD"])
+        cmds.append(["diff", "--no-renames", "--name-only", f"{base}..HEAD"])
     paths: set[str] = set()
     for cmd in cmds:
         for line in git(*cmd, cwd=root).splitlines():
@@ -90,13 +92,24 @@ def changed_files(root: str, base: str | None) -> list[str]:
     return sorted(paths)
 
 
-def check_frozen(root: str, base: str | None, extra: list[str]) -> list[str]:
+def check_frozen(changed: list[str], extra: list[str]) -> list[str]:
     patterns = FROZEN_PATTERNS + extra
-    return [
-        p
-        for p in changed_files(root, base)
-        if any(fnmatch(p, pat) for pat in patterns)
-    ]
+    return [p for p in changed if any(fnmatch(p, pat) for pat in patterns)]
+
+
+def map_paths(root: str, edges: str) -> set[str]:
+    """Root-relative paths of the map, however --edges spells it (./x, absolute,
+    from a subdirectory). A symlinked map counts as both the link and its target."""
+    top = os.path.realpath(root)
+    link = os.path.join(os.path.realpath(os.path.dirname(edges) or "."), os.path.basename(edges))
+    return {os.path.relpath(p, top) for p in (link, os.path.realpath(edges))}
+
+
+def is_tracked(root: str, path: str) -> bool:
+    return subprocess.run(
+        ["git", "ls-files", "--error-unmatch", "--", f":(literal){path}"],
+        capture_output=True, check=False, cwd=root,
+    ).returncode == 0
 
 
 # --------------------------------------------------------------------------
@@ -113,7 +126,7 @@ class Run:
         self.status: dict[str, str] = {}
         self.output: dict[str, list[str]] = {}
         self.build_failed: dict[str, str] = {}  # package/crate -> output tail
-        self.pkg_fail: set[str] = set()  # packages that failed with passing tests: crashed harness
+        self.pkg_fail: set[str] = set()  # packages that failed with no failing test: crashed harness
         self.env_error: str = ""
 
 
@@ -160,7 +173,9 @@ def run_go(cwd: str, pkg: str) -> Run:
         # Package failed with no test events: it did not compile (or TestMain died).
         tail = "".join(build_out.get(p, []) + build_out.get(f"{p} [{p}.test]", []))
         run.build_failed[p] = tail[-3000:] or proc.stderr[-3000:]
-    run.pkg_fail = pkg_fail & seen_pkgs
+    # An ordinary red test also fails its package; only an unexplained failure is a crash.
+    red_pkgs = {k.split("::", 1)[0] for k, s in run.status.items() if s == "fail"}
+    run.pkg_fail = (pkg_fail & seen_pkgs) - red_pkgs
     explained = no_compile or run.pkg_fail or any(s == "fail" for s in run.status.values())
     if proc.returncode != 0 and not explained:
         run.env_error = (
@@ -171,7 +186,7 @@ def run_go(cwd: str, pkg: str) -> Run:
 
 
 RUST_RUNNING = re.compile(r"^\s*Running (?:unittests )?(\S+)(?: \(([^)]+)\))?")
-RUST_TEST = re.compile(r"^test (\S+) \.\.\. (ok|FAILED|ignored)")
+RUST_TEST = re.compile(r"^test (\S+)(?: - should panic)? \.\.\. (ok|FAILED|ignored)")
 RUST_COMPILE_FAIL = re.compile(r"error: could not compile `([^`]+)`")
 
 
@@ -355,10 +370,20 @@ def body_violation(base: list[str], cur: list[str]) -> str | None:
 # --------------------------------------------------------------------------
 
 
-def run_tests(lang: str, cwd: str, target: str, cache_root: str) -> Run:
+def run_tests(lang: str, cwd: str, target: str, cargo_target: str) -> Run:
     if lang == "go":
         return run_go(cwd, target)
-    return run_rust(cwd, target, os.path.join(cache_root, "cargo-target"))
+    return run_rust(cwd, target, cargo_target)
+
+
+def work_cargo_target(root: str) -> str:
+    """Cargo target dir of this checkout only.
+
+    Cargo decides freshness by mtime, so two source trees sharing a target dir can
+    run each other's binaries. --git-dir (not --git-common-dir) is per worktree.
+    """
+    git_dir = git("rev-parse", "--git-dir", cwd=root).strip()
+    return os.path.join(root, git_dir, "seamloop", "cargo-target-work")
 
 
 def cache_dir(root: str) -> str:
@@ -378,11 +403,12 @@ def base_snapshot(root: str, prefix: str, base: str, lang: str, target: str) -> 
             return json.load(fh)
 
     print(f"[seamloop]   running tests at base {sha[:12]} in a temporary worktree...")
-    wt = tempfile.mkdtemp(prefix="seamloop-base-")
+    tmp = tempfile.mkdtemp(prefix="seamloop-base-")
+    wt = os.path.join(tmp, "tree")
     try:
         git("worktree", "add", "--detach", "--force", wt, sha, cwd=root)
         cwd = os.path.join(wt, prefix)
-        run = run_tests(lang, cwd, target, cache_root)
+        run = run_tests(lang, cwd, target, os.path.join(tmp, "cargo-target"))
         if run.env_error:
             die(
                 f"base run at {sha[:12]} failed before any test ran; refusing to "
@@ -402,7 +428,7 @@ def base_snapshot(root: str, prefix: str, base: str, lang: str, target: str) -> 
             ["git", "worktree", "remove", "--force", wt],
             capture_output=True, check=False, cwd=root,
         )
-        shutil.rmtree(wt, ignore_errors=True)
+        shutil.rmtree(tmp, ignore_errors=True)
     if not snap["build_failed"]:  # a failure may be environmental: rerun next time
         with open(cache, "w", encoding="utf-8") as fh:
             json.dump(snap, fh)
@@ -433,7 +459,7 @@ def ratchet(args, root: str, prefix: str) -> list[str]:
     cwd = os.path.join(root, prefix)
     errors: list[str] = []
     print("[seamloop]   running tests in the working tree...")
-    run = run_tests(args.lang, cwd, args.target, cache_dir(root))
+    run = run_tests(args.lang, cwd, args.target, work_cargo_target(root))
     if run.env_error:
         die(f"test run failed before any test ran:\n{run.env_error}")
     cur = run.status
@@ -536,17 +562,18 @@ def main() -> int:
     root = git("rev-parse", "--show-toplevel").strip()
     prefix = git("rev-parse", "--show-prefix").strip()
 
-    edge_rel = os.path.relpath(os.path.abspath(args.edges), root) if args.edges else None
-    patterns = args.lock + ([args.edges] if args.edges else [])
+    changed = changed_files(root, args.base)
+    maps = map_paths(root, args.edges) if args.edges else set()
     errors = []
-    for p in check_frozen(root, args.base, patterns):
-        if edge_rel and p == edge_rel:
-            errors.append(
-                f"the map changed ({args.edges}): only a human edits the map — commit the "
-                "approved map, then set a fresh --base for the next slice"
-            )
-        else:
-            errors.append(f"frozen file changed: {p}")
+    if maps & set(changed):
+        errors.append(
+            f"the map changed ({args.edges}): only a human edits the map — commit the "
+            "approved map, then set a fresh --base for the next slice"
+        )
+    for p in sorted(maps - set(changed)):
+        if not is_tracked(root, p):
+            warn(f"the map is not tracked in this repo, so changes to it cannot be detected: {p}")
+    errors += [f"frozen file changed: {p}" for p in check_frozen(changed, args.lock) if p not in maps]
     errors += ratchet(args, root, prefix)
 
     if errors:

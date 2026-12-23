@@ -119,6 +119,8 @@ Optional: copy `templates/go/golangci.yml` to `.golangci.yml` at your repo root 
 skills/            # github.com/dnatag/skills
 ├── LICENSE
 ├── README.md
+├── tests/
+│   └── test_seamloop_gate.py          # regression suite for the scripts
 └── skills/
     └── seamloop/
         ├── SKILL.md
@@ -136,8 +138,17 @@ skills/            # github.com/dnatag/skills
                 └── clippy.toml
 ```
 
+## Tests
+
+```bash
+python3 -m unittest discover -s tests -v    # needs git; Go and Rust cases skip without go / cargo
+```
+
+The suite runs `verify_component.sh` against throwaway repos. Set `SEAMLOOP_SCRIPTS=<dir>` to run it against another copy of the scripts.
+
 ## Changelog
 
+- **1.4.2** — Gate fixes, with a regression suite. Rust: the base and the working tree no longer share a cargo target dir (broken code could pass by running the base's binaries), and `#[should_panic]` tests are ratcheted. Go: an ordinary red test is no longer reported as a crashed harness, so the red budget works again. The map is frozen however `--edges` spells its path, and an untracked map warns. Moving a frozen file away counts as a change. Base results are re-cached; an old `.git/seamloop/cargo-target` can be deleted.
 - **1.4.1** — Review hardening (from a codex audit): verification fails closed — a package that exits nonzero with passing tests (crashed `TestMain`), a cargo run with no reported failure, and skipped-only targets under `--strict` all fail now. `--strict` requires `--base`, refuses `--no-lint`, and needs at least one executed passing test. The map is frozen on every run: only a human edits it, between slices; a changed map fails with instructions. Skipped→failing tests now count against the red budget. `--rename` validates identifiers and is printed. go.work: the gate refuses a target spanning modules and surfaces `go list` load errors. Docs state the heuristic limits (line ratchet, effect deny-list, Port counting, Kotlin advisory scan) and fix the sibling-import and bootstrap contradictions.
 - **1.4.0** — The map gate also runs for Kotlin (`verify_component.sh kotlin com.acme.checkout --edges <map>`, `check_kotlin_structure.py`): same laws, package names in the map, test source sets ignored, no toolchain needed. It checks structure only; no Gradle test gate yet. Map and Port/interface changes require a human — the agent proposes them in a Seam Escalation. `seamloop-v1.1.0` tag dropped.
 - **1.3.0** — Phase 0 feature map: a new feature is a cluster of one-package components, written as a map the Go gate reads on every run (`feature`, `component` and `effect` lines). It fails on an unmapped target, an undeclared package, a feature without a core, an effect or adapter inside a core or facade, and more than 3 Ports. `--strict` also requires every declared component to exist. golangci is optional.
